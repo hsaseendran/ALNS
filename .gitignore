@@ -1,0 +1,30 @@
+# Build directories
+build/
+cmake-build-*/
+
+# Compiled files
+*.o
+*.a
+*.so
+*.out
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Solution outputs
+solutions/
+*.json.bak
+
+# System
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Claude context
+.claude/

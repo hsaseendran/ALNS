@@ -1,0 +1,53 @@
+================================================================================
+PROBLEM: Vehicle Routing Problem with Resource Pick-up and Delivery (VRP-RPD)
+================================================================================
+
+OVERVIEW
+--------
+M agents service N customers from a depot. Each customer needs:
+1. DROP-OFF: Agent delivers a resource
+2. PROCESSING: Customer uses resource for processing_time[c] (no agent needed)
+3. PICK-UP: Agent collects the resource
+
+Objective: Minimize MAKESPAN (completion time of the LAST agent to return to depot)
+
+AGENT INVENTORY MODEL
+---------------------
+- Each agent STARTS with K resources in hand
+- DROP-OFF: agent loses 1 resource (requires inventory > 0)
+- PICK-UP: agent gains 1 resource (requires inventory < K)
+
+CONSTRAINTS
+-----------
+1. PRECEDENCE: pickup(c) cannot start until dropoff(c) + processing_time[c]
+2. CAPACITY: Must have resource to drop, must have room to pick
+3. DEPOT: All agents start and end at depot (location 0)
+
+KEY FLEXIBILITIES
+-----------------
+1. INTERLEAVING: Operations can be interleaved, not "all drops then all picks"
+   Example (K=2): Depot → D1 → D2 → P1 → D3 → P2 → P3 → Depot
+   (inventory: 2 → 1 → 0 → 1 → 0 → 1 → 2)
+
+2. CROSS-AGENT PICKUP: ANY agent can pick up from any customer
+   Agent A drops at customer 5, Agent B can pick up from customer 5
+
+MAKESPAN OPTIMIZATION
+---------------------
+- Makespan = max(agent_completion_time) across all agents
+- The critical agent (slowest) determines the objective\
+
+INPUT
+-----
+1. Distance matrix: travel_time[i][j] between locations (depot=0, customers=1..N)
+2. Processing times: processing_time[c] for each customer
+
+PARAMETERS
+----------
+- N: customers, M: agents, K: resources per agent
+
+PROBLEM SCALE
+-------------
+- Target: Solve problems with up to 1000 customers
+- Total operations: 2*N (one drop + one pick per customer), up to 2000 operations
+================================================================================
