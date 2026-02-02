@@ -24,14 +24,14 @@ constexpr float SCORE_IMPROVED = 9.0f;       // sigma_2
 constexpr float SCORE_ACCEPTED = 13.0f;      // sigma_3
 constexpr float SCORE_REJECTED = 0.0f;
 constexpr float REACTION_FACTOR = 0.1f;      // r
-constexpr float COOLING_RATE = 0.9999f;      // c (slower cooling for better exploration)
-constexpr float INITIAL_TEMP_FACTOR = 0.05f; // w
-constexpr float MAX_REMOVAL_FRACTION = 0.4f; // xi
+constexpr float COOLING_RATE = 0.9998f;      // c (faster cooling, rely on reheating)
+constexpr float INITIAL_TEMP_FACTOR = 0.15f; // w - higher for more initial exploration
+constexpr float MAX_REMOVAL_FRACTION = 0.15f; // xi - small focused removal (best performance)
 constexpr int MIN_REMOVAL = 4;
 constexpr int WEIGHT_UPDATE_INTERVAL = 100;
 constexpr int BEST_CHECK_INTERVAL = 1000;
-constexpr int STAGNATION_THRESHOLD = 1000;   // Reheat after this many iterations without improvement
-constexpr float REHEAT_FACTOR = 0.3f;        // Reheat to 30% of initial temperature
+constexpr int STAGNATION_THRESHOLD = 2000;   // Reheat after this many iterations without improvement
+constexpr float REHEAT_FACTOR = 0.5f;        // Reheat to 50% of initial temperature (more aggressive)
 
 // Destroy operator IDs
 constexpr int DESTROY_RANDOM = 0;

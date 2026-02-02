@@ -1,0 +1,399 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{hyperref}
+\usepackage{geometry}
+\usepackage{xcolor}
+\usepackage{listings}
+
+\geometry{margin=1in}
+
+\title{GPU-Accelerated Adaptive Large Neighborhood Search for the Vehicle Routing Problem with Resource Pick-up and Delivery}
+\author{ALNS Implementation Report}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This report presents a GPU-accelerated implementation of the Adaptive Large Neighborhood Search (ALNS) metaheuristic for solving the Vehicle Routing Problem with Resource Pick-up and Delivery (VRP-RPD). We describe the algorithm design, CUDA implementation, parameter tuning experiments, and comparative analysis against a Biased Random-Key Genetic Algorithm (BRKGA) baseline. Our implementation achieves up to 47,000 iterations per second on 4 NVIDIA L40S GPUs, with solution quality competitive with BRKGA on certain problem instances.
+\end{abstract}
+
+\section{Introduction}
+
+\subsection{Problem Description}
+The Vehicle Routing Problem with Resource Pick-up and Delivery (VRP-RPD) is a variant of the classical VRP where:
+\begin{itemize}
+    \item Multiple agents (vehicles) start from a central depot
+    \item Each customer requires a \textbf{drop-off} of resources followed by a \textbf{pick-up} after processing
+    \item Each agent has limited resource capacity $K$
+    \item The objective is to minimize the \textbf{makespan} (maximum completion time across all agents)
+\end{itemize}
+
+\subsection{Problem Constraints}
+\begin{enumerate}
+    \item \textbf{Precedence}: For each customer $c$, the drop-off must occur before the pick-up
+    \item \textbf{Processing time}: The pick-up can only occur after $\text{drop\_time}(c) + \text{processing\_time}(c)$
+    \item \textbf{Capacity}: Each agent can carry at most $K$ resources at any time
+    \item \textbf{Same-agent constraint}: Drop-off and pick-up for a customer must be performed by the same agent
+\end{enumerate}
+
+\subsection{Benchmark Instances}
+We use the Berlin52 benchmark with 51 customers and 6 agents, each with capacity 4. Processing time variants include:
+\begin{itemize}
+    \item \textbf{Base}: Standard processing times ($\sim$875--1500 time units)
+    \item \textbf{2x}: Processing times doubled
+    \item \textbf{5x}: Processing times multiplied by 5
+    \item \textbf{1R10}: Random multiplier $\in [1, 10]$ per customer
+    \item \textbf{1R20}: Random multiplier $\in [1, 20]$ per customer
+\end{itemize}
+
+\section{Adaptive Large Neighborhood Search}
+
+\subsection{Algorithm Overview}
+ALNS is a metaheuristic that iteratively improves solutions through a destroy-repair cycle with adaptive operator selection. The key components are:
+
+\begin{algorithm}[H]
+\caption{ALNS Main Loop}
+\begin{algorithmic}[1]
+\STATE Initialize solution $s$ using nearest neighbor heuristic
+\STATE $s^* \leftarrow s$ (best solution)
+\STATE Initialize operator weights uniformly
+\WHILE{stopping criterion not met}
+    \STATE Select destroy operator $d$ via roulette wheel
+    \STATE Select repair operator $r$ via roulette wheel
+    \STATE $s' \leftarrow r(d(s))$ (destroy then repair)
+    \IF{accept($s'$, $s$, temperature)}
+        \STATE $s \leftarrow s'$
+        \IF{$f(s') < f(s^*)$}
+            \STATE $s^* \leftarrow s'$
+        \ENDIF
+    \ENDIF
+    \STATE Update operator weights based on performance
+    \STATE Cool temperature
+\ENDWHILE
+\RETURN $s^*$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Destroy Operators}
+We implement six destroy operators:
+
+\begin{table}[h]
+\centering
+\caption{Destroy Operators}
+\begin{tabular}{@{}lp{10cm}@{}}
+\toprule
+\textbf{Operator} & \textbf{Description} \\
+\midrule
+Random & Removes randomly selected customers \\
+Worst & Removes customers with highest removal cost (travel savings) \\
+Shaw & Removes related customers (similar location, processing time) \\
+Cluster & Removes geographically clustered customers \\
+Route & Removes all customers from a randomly selected route \\
+Critical Path & Removes customers from the bottleneck agent (highest completion time) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Repair Operators}
+We implement four repair operators:
+
+\begin{table}[h]
+\centering
+\caption{Repair Operators}
+\begin{tabular}{@{}lp{10cm}@{}}
+\toprule
+\textbf{Operator} & \textbf{Description} \\
+\midrule
+Greedy & Insert each customer at the position with minimum insertion cost \\
+Regret-2 & Consider difference between best and second-best insertion \\
+Regret-3 & Consider difference between best and third-best insertion \\
+Regret-M & Consider difference across all $M$ agents \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Acceptance Criterion}
+We use simulated annealing with the acceptance probability:
+\begin{equation}
+P(\text{accept}) = \begin{cases}
+1 & \text{if } \Delta < 0 \\
+\exp(-\Delta / T) & \text{otherwise}
+\end{cases}
+\end{equation}
+where $\Delta = f(s') - f(s)$ is the objective change and $T$ is the temperature.
+
+\subsection{Operator Weight Update}
+Operator weights are updated based on performance scores:
+\begin{equation}
+w_i^{new} = w_i^{old} \cdot (1 - \rho) + \rho \cdot \frac{\text{score}_i}{\text{attempts}_i}
+\end{equation}
+where $\rho = 0.1$ is the reaction factor.
+
+Scoring scheme:
+\begin{itemize}
+    \item New global best: +15 points
+    \item Improved current: +9 points
+    \item Accepted (worse): +3 points
+    \item Rejected: +0 points
+\end{itemize}
+
+\section{GPU Implementation}
+
+\subsection{Architecture}
+The implementation uses CUDA with the following design:
+\begin{itemize}
+    \item \textbf{Multi-GPU}: Supports 1--8 GPUs running in parallel
+    \item \textbf{Persistent threads}: Each CUDA block runs an independent ALNS instance
+    \item \textbf{Shared memory}: Used for solution evaluation and parallel repair
+    \item \textbf{Global best sharing}: Lock-free updates to shared best solution across blocks
+\end{itemize}
+
+\subsection{Parallelization Strategy}
+\begin{itemize}
+    \item 32 CUDA blocks per GPU, each running independent ALNS
+    \item 128 threads per block for parallel insertion evaluation
+    \item Periodic synchronization to share best solutions
+    \item XorShift128 RNG seeded by block ID and GPU ID
+\end{itemize}
+
+\subsection{Performance Optimizations}
+\begin{enumerate}
+    \item \textbf{Vectorized solution copy}: Parallel copying using all threads
+    \item \textbf{Coalesced memory access}: Structure-of-arrays layout for customer data
+    \item \textbf{Fast insertion heuristic}: O(N) greedy insertion instead of O(N$^2$) full evaluation
+    \item \textbf{Periodic local search}: Cross-agent exchange and pickup repositioning every 500 iterations
+\end{enumerate}
+
+\section{Parameter Tuning Experiments}
+
+\subsection{Experimental Setup}
+\begin{itemize}
+    \item Hardware: 4$\times$ NVIDIA L40S GPUs
+    \item Problem: Berlin52 with 6 agents, 4 resources per agent
+    \item Iterations: 100,000--500,000 per run
+    \item Metric: Final makespan (lower is better)
+\end{itemize}
+
+\subsection{Removal Fraction Experiments}
+We tested different maximum removal fractions:
+
+\begin{table}[h]
+\centering
+\caption{Effect of Removal Fraction on Solution Quality}
+\begin{tabular}{@{}ccc@{}}
+\toprule
+\textbf{Max Removal} & \textbf{Makespan} & \textbf{Improvement} \\
+\midrule
+60\% & 4918 & 27.6\% \\
+40\% & 4502 & 33.7\% \\
+30\% & 4579 & 32.6\% \\
+25\% & 4456 & 34.4\% \\
+20\% & 4411 & 35.1\% \\
+\textbf{15\%} & \textbf{4378} & \textbf{35.6\%} \\
+10\% & 4377 & 35.6\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Finding}: Smaller removal fractions (10--15\%) perform better than larger ones, suggesting that focused local search outperforms large neighborhood exploration for this problem.
+
+\subsection{Load Balancing Penalty Experiments}
+We tested different penalties for inserting into overloaded agents:
+
+\begin{table}[h]
+\centering
+\caption{Effect of Load Balancing Penalty}
+\begin{tabular}{@{}ccc@{}}
+\toprule
+\textbf{Penalty Factor} & \textbf{Makespan} & \textbf{Improvement} \\
+\midrule
+10\% of gap & 4502 & 33.7\% \\
+\textbf{20\% of gap} & \textbf{4355} & \textbf{35.9\%} \\
+30\% of gap & 4580 & 32.6\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The penalty is computed as:
+\begin{equation}
+\text{penalty} = 0.2 \cdot (\text{completion}_a - \text{min\_completion}) +
+\begin{cases}
+100 & \text{if } a \text{ is bottleneck} \\
+0 & \text{otherwise}
+\end{cases}
+\end{equation}
+
+\subsection{Temperature Schedule Experiments}
+\begin{table}[h]
+\centering
+\caption{Temperature Parameters}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Parameter} & \textbf{Best Value} \\
+\midrule
+Initial temperature factor & 0.15 \\
+Cooling rate & 0.9998 \\
+Reheat factor & 0.5 (50\% of initial) \\
+Stagnation threshold & 2000 iterations \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Best Configuration}
+The optimal parameter configuration found:
+\begin{itemize}
+    \item Maximum removal fraction: 15\%
+    \item Load balancing penalty: 20\% of gap to minimum + 100 for bottleneck
+    \item Cooling rate: 0.9998 (fast cooling)
+    \item Reheat factor: 0.5 (aggressive reheat)
+    \item Stagnation threshold: 2000 iterations
+\end{itemize}
+
+\section{Comparison with BRKGA}
+
+\subsection{Experimental Results}
+We compare our ALNS implementation against a BRKGA baseline on Berlin52 variants:
+
+\begin{table}[h]
+\centering
+\caption{ALNS vs BRKGA Comparison}
+\begin{tabular}{@{}lcccl@{}}
+\toprule
+\textbf{Benchmark} & \textbf{BRKGA} & \textbf{ALNS} & \textbf{Gap} & \textbf{Winner} \\
+\midrule
+Base & 4221 & 4355 & $-3.2\%$ & BRKGA \\
+2x & 5981 & 7668 & $-28.2\%$ & BRKGA \\
+5x & 11809 & 11759 & $+0.4\%$ & ALNS \\
+1R10-1 & 16068 & 17216 & $-7.1\%$ & BRKGA \\
+1R20-1 & 32607 & 32641 & $-0.1\%$ & BRKGA \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Overall Score}: BRKGA 4, ALNS 1
+
+\subsection{Runtime Comparison}
+\begin{table}[h]
+\centering
+\caption{Runtime Comparison}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Algorithm} & \textbf{Time} & \textbf{Iterations/sec} \\
+\midrule
+BRKGA & 180--270 seconds & N/A \\
+ALNS (4 GPUs) & 2--3 seconds & 47,000 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+ALNS is approximately \textbf{60--100$\times$ faster} than BRKGA, though solution quality is generally lower.
+
+\subsection{Analysis of Results}
+
+\subsubsection{Why ALNS Wins on 5x}
+The 5x case has uniformly scaled processing times where:
+\begin{itemize}
+    \item Processing time dominates over travel time
+    \item Load balancing becomes the primary optimization target
+    \item Our 20\% penalty effectively distributes work across agents
+    \item Relative customer importance remains unchanged
+\end{itemize}
+
+\subsubsection{Why ALNS Loses on 2x}
+The 2x case represents a ``sweet spot'' where:
+\begin{itemize}
+    \item Both travel time and processing time are equally important
+    \item Greedy insertion may miss globally optimal assignments
+    \item BRKGA's population-based search explores more diverse solutions
+\end{itemize}
+
+\subsubsection{Why ALNS Loses on 1R10/1R20}
+Heterogeneous processing times create:
+\begin{itemize}
+    \item ``Critical'' customers with very high processing times
+    \item Need for strategic placement of these customers
+    \item BRKGA better identifies and distributes critical customers
+    \item ALNS greedy insertion doesn't specifically target them
+\end{itemize}
+
+\section{Conclusions and Future Work}
+
+\subsection{Summary}
+We presented a GPU-accelerated ALNS implementation for VRP-RPD that achieves:
+\begin{itemize}
+    \item 47,000 iterations/second on 4 GPUs
+    \item 35.9\% improvement over initial solutions on the base case
+    \item Competitive results on uniformly-scaled processing times (5x)
+    \item 60--100$\times$ speedup over BRKGA
+\end{itemize}
+
+\subsection{Limitations}
+\begin{itemize}
+    \item Solution quality below BRKGA on most benchmarks
+    \item Particularly weak on 2x case (28\% gap)
+    \item Deterministic RNG leads to identical solutions across runs
+\end{itemize}
+
+\subsection{Future Work}
+\begin{enumerate}
+    \item \textbf{Adaptive strategies}: Detect problem type (travel-dominated vs processing-dominated) and adjust parameters accordingly
+    \item \textbf{Critical customer handling}: Identify high-processing customers and prioritize their placement
+    \item \textbf{Hybrid approach}: Combine ALNS with BRKGA for diversification
+    \item \textbf{Random seeding}: Add time-based RNG seeding for solution diversity
+    \item \textbf{Processing-aware insertion}: Weight insertion cost by customer processing time
+\end{enumerate}
+
+\appendix
+
+\section{Algorithm Parameters}
+\begin{table}[h]
+\centering
+\caption{Complete Parameter List}
+\begin{tabular}{@{}llc@{}}
+\toprule
+\textbf{Parameter} & \textbf{Description} & \textbf{Value} \\
+\midrule
+\texttt{MAX\_REMOVAL\_FRACTION} & Maximum customers to remove & 0.15 \\
+\texttt{MIN\_REMOVAL} & Minimum customers to remove & 4 \\
+\texttt{COOLING\_RATE} & Temperature decay factor & 0.9998 \\
+\texttt{INITIAL\_TEMP\_FACTOR} & Initial temperature multiplier & 0.15 \\
+\texttt{REHEAT\_FACTOR} & Reheat temperature ratio & 0.5 \\
+\texttt{STAGNATION\_THRESHOLD} & Iterations before reheat & 2000 \\
+\texttt{REACTION\_FACTOR} & Operator weight update rate & 0.1 \\
+\texttt{WEIGHT\_UPDATE\_INTERVAL} & Iterations between weight updates & 100 \\
+\texttt{BLOCK\_SIZE} & Threads per CUDA block & 128 \\
+\texttt{NUM\_BLOCKS} & CUDA blocks per GPU & 32 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Solution Format}
+Solutions are stored in JSON format with the following structure:
+\begin{lstlisting}[basicstyle=\small\ttfamily]
+{
+  "instance": "berlin52",
+  "makespan": 4355.0,
+  "routes": [
+    {
+      "agent": 0,
+      "finish_time": 3577.0,
+      "stops": [
+        {"time": 0, "op": "D", "node": 17},
+        {"time": 886, "op": "P", "node": 17},
+        ...
+      ]
+    },
+    ...
+  ]
+}
+\end{lstlisting}
+
+\end{document}

@@ -30,6 +30,11 @@ __device__ void applyCrossAgentExchange(
     const float* processing_times, int travel_pitch,
     int max_iterations);
 
+__device__ void applyPickupRepositioning(
+    Solution* sol, const float* travel_times,
+    const float* processing_times, int travel_pitch,
+    int max_iterations);
+
 // ============================================================================
 // OPERATOR WEIGHT UPDATE
 // ============================================================================
@@ -207,7 +212,7 @@ __global__ void alnsMainLoopKernel(
             destroy_op = rouletteWheelSelect(state->destroy_weights, NUM_DESTROY_OPS, rng);
             repair_op = rouletteWheelSelect(state->repair_weights, NUM_REPAIR_OPS, rng);
 
-            // Determine removal size (10-40% of customers)
+            // Determine removal size
             int min_remove = max(MIN_REMOVAL, d_params.num_customers / 10);
             int max_remove = min(d_params.num_customers / 2,
                                 static_cast<int>(MAX_REMOVAL_FRACTION * d_params.num_customers));
@@ -330,11 +335,14 @@ __global__ void alnsMainLoopKernel(
                 updateOperatorWeights(state);
             }
 
-            // Periodic cross-agent exchange to balance pickups (every 500 iterations)
+            // Periodic local search to optimize pickup positions (every 500 iterations)
             if (state->iteration % 500 == 0) {
+                // First try repositioning pickups within same agent
+                applyPickupRepositioning(current, travel_times, processing_times, travel_pitch, 3);
+                // Then try cross-agent exchange
                 applyCrossAgentExchange(current, travel_times, processing_times, travel_pitch, 1);
                 current_makespan = current->makespan;
-                // Check if cross-agent improved current to new best
+                // Check if local search improved current to new best
                 if (current_makespan < best->makespan) {
                     copySolutionVectorized(best, current, 0, 1);
                     best->makespan = current_makespan;
