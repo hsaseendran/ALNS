@@ -184,11 +184,11 @@ __device__ InsertionResult findBestInsertion(
                             sol, travel_times, processing_times, travel_pitch,
                             drop_agent, customer, drop_pos, pick_pos, pickup_ready, nullptr, false);
                     } else {
-                        // Different agents: skip inventory check for cross-agent
-                        // (inventory will balance during full repair phase)
+                        // Different agents: pickup-only insertion on pick_agent
+                        // Inventory check is valid (pick agent's inventory is independent)
                         new_pick_agent_completion = computeAgentCompletionWithInsertion(
                             sol, travel_times, processing_times, travel_pitch,
-                            pick_agent, customer, -1, pick_pos, pickup_ready, nullptr, true);
+                            pick_agent, customer, -1, pick_pos, pickup_ready, nullptr, false);
                     }
 
                     if (new_pick_agent_completion >= FLT_MAX * 0.5f) continue;
@@ -248,13 +248,13 @@ __device__ InsertionResult findBestInsertion(
         }
     }
 
-    // For now, prefer same-agent to ensure inventory feasibility
-    // Cross-agent requires careful position selection to avoid inventory overflow
-    // TODO: Implement dedicated cross-agent swap operator
-    if (best_same.feasible) {
-        return best_same;
+    // Return whichever insertion is better (same-agent or cross-agent)
+    // Cross-agent pickups are valid in VRP-RPD: any agent can pick up from any customer
+    if (best_same.feasible && best_cross.feasible) {
+        return (best_same.cost <= best_cross.cost) ? best_same : best_cross;
     }
-    return best_cross;  // Fall back to cross-agent only if same-agent not feasible
+    if (best_same.feasible) return best_same;
+    return best_cross;
 }
 
 // Helper: estimate drop-off completion time
@@ -478,21 +478,24 @@ __device__ float computePickInsertionCost(
 // ============================================================================
 
 // Helper: update completion times for all agents after insertions
+// Two-pass approach: handles cross-agent pickups (D on agent A, P on agent B)
+// Pass 1: Compute all DROP times and pickup_ready values
+// Pass 2: Recompute with correct pickup_ready for cross-agent PICKs
 __device__ void updateCompletionTimes(
     Solution* sol,
     const float* travel_times,
     const float* processing_times,
     int travel_pitch
 ) {
-    // Temporary buffer for pickup ready times
     float pickup_ready[MAX_CUSTOMERS];
+
+    // Initialize pickup_ready to 0 (will be set by DROP operations)
     for (int c = 0; c < d_params.num_customers; c++) {
         pickup_ready[c] = 0.0f;
     }
 
-    float makespan = 0.0f;
-
-    // First pass: compute drop times and pickup ready times
+    // Pass 1: Walk all routes — DROPs write correct pickup_ready,
+    //         PICKs use whatever pickup_ready is available (may be 0 for cross-agent)
     for (int agent = 0; agent < d_params.num_agents; agent++) {
         int route_len = sol->route_lengths[agent];
         float time = 0.0f;
@@ -507,12 +510,22 @@ __device__ void updateCompletionTimes(
 
             if (type == OP_DROP_OFF) {
                 pickup_ready[c] = time + processing_times[c];
+                sol->dropoff_time[c] = time;
+                sol->pickup_ready_time[c] = pickup_ready[c];
+            } else {
+                time = fmaxf(time, pickup_ready[c]);
+                sol->pickup_actual_time[c] = time;
             }
             location = c + 1;
         }
+
+        time += travel_times[location * travel_pitch + 0];
+        sol->completion_times[agent] = time;
     }
 
-    // Second pass: compute actual completion times with waiting
+    // Pass 2: Recompute with correct pickup_ready for all PICKs
+    // (needed when a PICK is on an earlier agent than its DROP)
+    float makespan = 0.0f;
     for (int agent = 0; agent < d_params.num_agents; agent++) {
         int route_len = sol->route_lengths[agent];
         float time = 0.0f;
@@ -525,13 +538,17 @@ __device__ void updateCompletionTimes(
 
             time += travel_times[location * travel_pitch + (c + 1)];
 
-            if (type == OP_PICK_UP) {
+            if (type == OP_DROP_OFF) {
+                pickup_ready[c] = time + processing_times[c];
+                sol->dropoff_time[c] = time;
+                sol->pickup_ready_time[c] = pickup_ready[c];
+            } else {
                 time = fmaxf(time, pickup_ready[c]);
+                sol->pickup_actual_time[c] = time;
             }
             location = c + 1;
         }
 
-        // Return to depot
         time += travel_times[location * travel_pitch + 0];
         sol->completion_times[agent] = time;
         makespan = fmaxf(makespan, time);
@@ -735,7 +752,102 @@ __device__ InsertionResult findBestInsertionForAgent(
 }
 
 // ============================================================================
-// CROSS-AGENT EXCHANGE LOCAL SEARCH
+// CUSTOMER RELOCATION HELPERS (same-agent constraint: D+P always together)
+// ============================================================================
+
+// Simulate a route with a customer's D+P removed, returning completion time
+__device__ float simulateRouteWithCustomerRemoved(
+    const Solution* sol,
+    const float* travel_times,
+    const float* processing_times,
+    int travel_pitch,
+    int agent,
+    int customer_to_remove,
+    float* pickup_ready  // Caller-provided buffer [MAX_CUSTOMERS]
+) {
+    float time = 0.0f;
+    int location = 0;
+    int inventory = d_params.resources_per_agent;
+
+    for (int i = 0; i < sol->route_lengths[agent]; i++) {
+        int c = getCustomer(sol->route_ops[agent][i]);
+        if (c == customer_to_remove) continue;  // Skip this customer's D+P
+        int type = getOpType(sol->route_ops[agent][i]);
+
+        time += travel_times[location * travel_pitch + (c + 1)];
+
+        if (type == OP_DROP_OFF) {
+            inventory--;
+            pickup_ready[c] = time + processing_times[c];
+        } else {
+            time = fmaxf(time, pickup_ready[c]);
+            inventory++;
+        }
+        location = c + 1;
+    }
+
+    // Return to depot
+    time += travel_times[location * travel_pitch + 0];
+    return time;
+}
+
+// Simulate a route with a new customer's D+P inserted at given virtual positions
+// Returns completion time, or FLT_MAX if infeasible
+__device__ float simulateRouteWithCustomerInserted(
+    const Solution* sol,
+    const float* travel_times,
+    const float* processing_times,
+    int travel_pitch,
+    int agent,        // Target agent (existing route)
+    int customer,     // Customer to insert
+    int d_pos,        // Virtual position for dropoff (0..route_len)
+    int p_pos,        // Virtual position for pickup (d_pos+1..route_len+1)
+    float* pickup_ready  // Caller-provided buffer [MAX_CUSTOMERS]
+) {
+    float time = 0.0f;
+    int location = 0;
+    int inventory = d_params.resources_per_agent;
+
+    int route_len = sol->route_lengths[agent];
+    int op_idx = 0;
+
+    for (int vi = 0; vi < route_len + 2; vi++) {
+        int c, type;
+
+        if (vi == d_pos) {
+            c = customer;
+            type = OP_DROP_OFF;
+        } else if (vi == p_pos) {
+            c = customer;
+            type = OP_PICK_UP;
+        } else {
+            OperationID op = sol->route_ops[agent][op_idx++];
+            c = getCustomer(op);
+            type = getOpType(op);
+        }
+
+        time += travel_times[location * travel_pitch + (c + 1)];
+
+        if (type == OP_DROP_OFF) {
+            if (inventory <= 0) return FLT_MAX;
+            inventory--;
+            pickup_ready[c] = time + processing_times[c];
+        } else {
+            time = fmaxf(time, pickup_ready[c]);
+            if (inventory >= d_params.resources_per_agent) return FLT_MAX;
+            inventory++;
+        }
+
+        location = c + 1;
+    }
+
+    // Return to depot
+    time += travel_times[location * travel_pitch + 0];
+    return time;
+}
+
+// ============================================================================
+// CROSS-AGENT EXCHANGE LOCAL SEARCH (legacy pickup-swap helpers below - unused)
 // ============================================================================
 
 // Remove pickup from one agent and insert on another
@@ -1117,8 +1229,8 @@ float computeCompletionWithPickupMoved(
     return time;
 }
 
-// Pickup repositioning local search (within same agent)
-// Tries moving pickups to different positions within the same route
+// Pickup repositioning local search (same-agent + cross-agent)
+// Tries moving pickups to different positions on same or different agents
 __device__ void applyPickupRepositioning(
     Solution* sol,
     const float* travel_times,
@@ -1129,95 +1241,153 @@ __device__ void applyPickupRepositioning(
     for (int iter = 0; iter < max_iterations; iter++) {
         float best_improvement = 0.0f;
         int best_customer = -1;
-        int best_agent = -1;
-        int best_new_pos = -1;  // Position in route WITHOUT old pickup
+        int best_src_agent = -1;
+        int best_tgt_agent = -1;
+        int best_new_pos = -1;
         int best_old_pos = -1;
 
         float current_makespan = sol->makespan;
 
         // Try repositioning each pickup
         for (int c = 0; c < d_params.num_customers; c++) {
-            int agent = sol->pickup_agent[c];
-            if (agent < 0) continue;
+            int src_agent = sol->pickup_agent[c];
+            if (src_agent < 0) continue;
 
-            // Only consider pickups belonging to bottleneck agent (or close to it)
-            if (sol->completion_times[agent] < current_makespan - 100.0f) continue;
+            // Only consider pickups on bottleneck or near-bottleneck agents
+            if (sol->completion_times[src_agent] < current_makespan - 100.0f) continue;
 
+            int drop_agent = sol->dropoff_agent[c];
             int drop_pos = sol->dropoff_position[c];
             int curr_pick_pos = sol->pickup_position[c];
-            int route_len = sol->route_lengths[agent];
+            int src_route_len = sol->route_lengths[src_agent];
+            float pickup_ready = sol->pickup_ready_time[c];
 
-            // Compute position in "virtual" route without this pickup
-            // (positions after curr_pick_pos shift down by 1)
-            int virtual_route_len = route_len - 1;
+            // === Same-agent repositioning ===
+            {
+                int virtual_route_len = src_route_len - 1;
+                int min_new_pos = (src_agent == drop_agent) ? drop_pos + 1 : 0;
 
-            // Minimum pickup position is after the drop
-            // In virtual route, drop_pos stays the same since pickup is after drop
-            int min_new_pos = drop_pos + 1;
+                for (int new_pos = min_new_pos; new_pos <= virtual_route_len; new_pos++) {
+                    int actual_pos_in_orig = (new_pos >= curr_pick_pos) ? new_pos + 1 : new_pos;
+                    if (actual_pos_in_orig == curr_pick_pos) continue;
 
-            // Try all valid positions (different from current)
-            for (int new_pos = min_new_pos; new_pos <= virtual_route_len; new_pos++) {
-                // Skip if this is essentially the same position
-                int actual_pos_in_orig = (new_pos >= curr_pick_pos) ? new_pos + 1 : new_pos;
-                if (actual_pos_in_orig == curr_pick_pos) continue;
+                    float new_completion = computeCompletionWithPickupMoved(
+                        sol, travel_times, processing_times, travel_pitch,
+                        src_agent, c, curr_pick_pos, new_pos);
 
-                // Compute new completion time with pickup moved
-                float new_completion = computeCompletionWithPickupMoved(
-                    sol, travel_times, processing_times, travel_pitch,
-                    agent, c, curr_pick_pos, new_pos);
+                    if (new_completion >= FLT_MAX * 0.5f) continue;
 
-                if (new_completion >= FLT_MAX * 0.5f) continue;
+                    float new_makespan = new_completion;
+                    for (int a = 0; a < d_params.num_agents; a++) {
+                        if (a != src_agent) {
+                            new_makespan = fmaxf(new_makespan, sol->completion_times[a]);
+                        }
+                    }
 
-                // Compute new makespan
-                float new_makespan = new_completion;
-                for (int a = 0; a < d_params.num_agents; a++) {
-                    if (a != agent) {
-                        new_makespan = fmaxf(new_makespan, sol->completion_times[a]);
+                    float improvement = current_makespan - new_makespan;
+                    if (improvement > best_improvement) {
+                        best_improvement = improvement;
+                        best_customer = c;
+                        best_src_agent = src_agent;
+                        best_tgt_agent = src_agent;  // same agent
+                        best_new_pos = new_pos;
+                        best_old_pos = curr_pick_pos;
                     }
                 }
+            }
 
-                float improvement = current_makespan - new_makespan;
-                if (improvement > best_improvement) {
-                    best_improvement = improvement;
-                    best_customer = c;
-                    best_agent = agent;
-                    best_new_pos = new_pos;
-                    best_old_pos = curr_pick_pos;
+            // === Cross-agent repositioning: move pickup to a different agent ===
+            for (int tgt = 0; tgt < d_params.num_agents; tgt++) {
+                if (tgt == src_agent) continue;
+
+                int tgt_route_len = sol->route_lengths[tgt];
+
+                // Compute src_agent completion WITHOUT this pickup
+                // Simulate route skipping curr_pick_pos
+                float src_new_completion = 0.0f;
+                {
+                    float time = 0.0f;
+                    int location = 0;
+                    for (int i = 0; i < src_route_len; i++) {
+                        if (i == curr_pick_pos) continue;
+                        OperationID op = sol->route_ops[src_agent][i];
+                        int oc = getCustomer(op);
+                        int otype = getOpType(op);
+                        time += travel_times[location * travel_pitch + (oc + 1)];
+                        if (otype == OP_PICK_UP) {
+                            time = fmaxf(time, sol->pickup_ready_time[oc]);
+                        }
+                        location = oc + 1;
+                    }
+                    time += travel_times[location * travel_pitch + 0];
+                    src_new_completion = time;
+                }
+
+                // Try each position on target agent
+                int start_pos = (tgt == drop_agent) ? drop_pos + 1 : 0;
+                for (int pp = start_pos; pp <= tgt_route_len; pp++) {
+                    // Evaluate target agent with pickup inserted
+                    float tgt_new_completion = computeAgentCompletionWithInsertion(
+                        sol, travel_times, processing_times, travel_pitch,
+                        tgt, c, -1, pp, pickup_ready, nullptr, false);
+
+                    if (tgt_new_completion >= FLT_MAX * 0.5f) continue;
+
+                    // Compute new makespan
+                    float new_makespan = 0.0f;
+                    for (int a = 0; a < d_params.num_agents; a++) {
+                        float comp;
+                        if (a == src_agent) comp = src_new_completion;
+                        else if (a == tgt) comp = tgt_new_completion;
+                        else comp = sol->completion_times[a];
+                        new_makespan = fmaxf(new_makespan, comp);
+                    }
+
+                    float improvement = current_makespan - new_makespan;
+                    if (improvement > best_improvement) {
+                        best_improvement = improvement;
+                        best_customer = c;
+                        best_src_agent = src_agent;
+                        best_tgt_agent = tgt;
+                        best_new_pos = pp;
+                        best_old_pos = curr_pick_pos;
+                    }
                 }
             }
         }
 
         // Apply best improvement if found
         if (best_customer >= 0 && best_improvement > 0.001f) {
-            // Remove pickup from current position
-            for (int i = best_old_pos; i < sol->route_lengths[best_agent] - 1; i++) {
-                sol->route_ops[best_agent][i] = sol->route_ops[best_agent][i + 1];
+            // Remove pickup from source agent
+            for (int i = best_old_pos; i < sol->route_lengths[best_src_agent] - 1; i++) {
+                sol->route_ops[best_src_agent][i] = sol->route_ops[best_src_agent][i + 1];
             }
-            sol->route_lengths[best_agent]--;
+            sol->route_lengths[best_src_agent]--;
 
-            // Update positions for shifted operations
-            for (int c = 0; c < d_params.num_customers; c++) {
-                if (sol->dropoff_agent[c] == best_agent && sol->dropoff_position[c] > best_old_pos)
-                    sol->dropoff_position[c]--;
-                if (sol->pickup_agent[c] == best_agent && sol->pickup_position[c] > best_old_pos)
-                    sol->pickup_position[c]--;
+            // Update positions for shifted operations on source agent
+            for (int c2 = 0; c2 < d_params.num_customers; c2++) {
+                if (sol->dropoff_agent[c2] == best_src_agent && sol->dropoff_position[c2] > best_old_pos)
+                    sol->dropoff_position[c2]--;
+                if (sol->pickup_agent[c2] == best_src_agent && sol->pickup_position[c2] > best_old_pos)
+                    sol->pickup_position[c2]--;
             }
 
-            // Insert pickup at new position (best_new_pos is in the shortened route)
-            // Shift elements to make room
-            for (int i = sol->route_lengths[best_agent]; i > best_new_pos; i--) {
-                sol->route_ops[best_agent][i] = sol->route_ops[best_agent][i - 1];
+            // Insert pickup at new position on target agent
+            for (int i = sol->route_lengths[best_tgt_agent]; i > best_new_pos; i--) {
+                sol->route_ops[best_tgt_agent][i] = sol->route_ops[best_tgt_agent][i - 1];
             }
-            sol->route_ops[best_agent][best_new_pos] = makeOperationID(best_customer, OP_PICK_UP, best_agent);
-            sol->route_lengths[best_agent]++;
+            sol->route_ops[best_tgt_agent][best_new_pos] =
+                makeOperationID(best_customer, OP_PICK_UP, best_tgt_agent);
+            sol->route_lengths[best_tgt_agent]++;
 
-            // Update positions for shifted operations
-            for (int c = 0; c < d_params.num_customers; c++) {
-                if (sol->dropoff_agent[c] == best_agent && sol->dropoff_position[c] >= best_new_pos)
-                    sol->dropoff_position[c]++;
-                if (sol->pickup_agent[c] == best_agent && sol->pickup_position[c] >= best_new_pos)
-                    sol->pickup_position[c]++;
+            // Update positions for shifted operations on target agent
+            for (int c2 = 0; c2 < d_params.num_customers; c2++) {
+                if (sol->dropoff_agent[c2] == best_tgt_agent && sol->dropoff_position[c2] >= best_new_pos)
+                    sol->dropoff_position[c2]++;
+                if (sol->pickup_agent[c2] == best_tgt_agent && sol->pickup_position[c2] >= best_new_pos)
+                    sol->pickup_position[c2]++;
             }
+            sol->pickup_agent[best_customer] = best_tgt_agent;
             sol->pickup_position[best_customer] = best_new_pos;
 
             updateCompletionTimes(sol, travel_times, processing_times, travel_pitch);
@@ -1227,8 +1397,9 @@ __device__ void applyPickupRepositioning(
     }
 }
 
-// Cross-agent exchange local search
-// Tries swapping pickups between agents to improve makespan
+// Cross-agent customer relocation local search
+// Moves entire customers (D+P) from bottleneck agent to lighter agents
+// Handles case where D and P may already be on different agents
 __device__ void applyCrossAgentExchange(
     Solution* sol,
     const float* travel_times,
@@ -1236,43 +1407,663 @@ __device__ void applyCrossAgentExchange(
     int travel_pitch,
     int max_iterations
 ) {
+    float pickup_ready[MAX_CUSTOMERS];
+
     for (int iter = 0; iter < max_iterations; iter++) {
-        float best_improvement = 0.0f;  // Only accept improving moves
-        int best_cust1 = -1, best_cust2 = -1;
-        int best_pos1 = -1, best_pos2 = -1;
+        // Find bottleneck agent (highest completion time)
+        int bottleneck = 0;
+        for (int a = 1; a < d_params.num_agents; a++) {
+            if (sol->completion_times[a] > sol->completion_times[bottleneck])
+                bottleneck = a;
+        }
 
-        // Try all pairs of customers with pickups on different agents
-        for (int c1 = 0; c1 < d_params.num_customers; c1++) {
-            if (sol->pickup_agent[c1] < 0) continue;
+        float current_makespan = sol->makespan;
+        float best_improvement = 0.0f;
+        int best_customer = -1;
+        int best_target = -1;
+        int best_d_pos = -1, best_p_pos = -1;
 
-            for (int c2 = c1 + 1; c2 < d_params.num_customers; c2++) {
-                if (sol->pickup_agent[c2] < 0) continue;
-                if (sol->pickup_agent[c1] == sol->pickup_agent[c2]) continue;
+        // Try relocating each customer that has ANY operation on bottleneck
+        for (int c = 0; c < d_params.num_customers; c++) {
+            if (sol->dropoff_agent[c] != bottleneck && sol->pickup_agent[c] != bottleneck) continue;
 
-                int pos1, pos2;
-                float improvement = evaluatePickupSwap(
-                    sol, travel_times, processing_times, travel_pitch,
-                    c1, c2, &pos1, &pos2);
+            // Compute residual completion for bottleneck without this customer
+            float residual_comp = simulateRouteWithCustomerRemoved(
+                sol, travel_times, processing_times, travel_pitch,
+                bottleneck, c, pickup_ready);
 
-                if (improvement < best_improvement) {  // Negative = better
-                    best_improvement = improvement;
-                    best_cust1 = c1;
-                    best_cust2 = c2;
-                    best_pos1 = pos1;
-                    best_pos2 = pos2;
+            // Try inserting on each other agent
+            for (int target = 0; target < d_params.num_agents; target++) {
+                if (target == bottleneck) continue;
+
+                int target_len = sol->route_lengths[target];
+
+                // Try all valid (d_pos, p_pos) insertion positions
+                for (int d = 0; d <= target_len; d++) {
+                    for (int p = d + 1; p <= target_len + 1; p++) {
+                        float target_comp = simulateRouteWithCustomerInserted(
+                            sol, travel_times, processing_times, travel_pitch,
+                            target, c, d, p, pickup_ready);
+
+                        if (target_comp >= FLT_MAX * 0.5f) continue;
+
+                        // Compute new makespan
+                        float new_ms = fmaxf(residual_comp, target_comp);
+                        for (int a = 0; a < d_params.num_agents; a++) {
+                            if (a != bottleneck && a != target)
+                                new_ms = fmaxf(new_ms, sol->completion_times[a]);
+                        }
+
+                        float improvement = current_makespan - new_ms;
+                        if (improvement > best_improvement) {
+                            best_improvement = improvement;
+                            best_customer = c;
+                            best_target = target;
+                            best_d_pos = d;
+                            best_p_pos = p;
+                        }
+                    }
                 }
             }
         }
 
-        // Apply best improving swap
-        if (best_cust1 >= 0 && best_improvement < -0.001f) {
-            applyPickupSwap(sol, best_cust1, best_cust2, best_pos1, best_pos2);
+        // Apply best relocation if improving
+        if (best_customer >= 0 && best_improvement > 0.001f) {
+            int old_drop_agent = sol->dropoff_agent[best_customer];
+            int old_pick_agent = sol->pickup_agent[best_customer];
+
+            // Remove customer's operations from current agents
+            if (old_drop_agent == old_pick_agent) {
+                int new_len = 0;
+                for (int i = 0; i < sol->route_lengths[old_drop_agent]; i++) {
+                    if (getCustomer(sol->route_ops[old_drop_agent][i]) != best_customer)
+                        sol->route_ops[old_drop_agent][new_len++] = sol->route_ops[old_drop_agent][i];
+                }
+                sol->route_lengths[old_drop_agent] = new_len;
+            } else {
+                // Remove DROP from drop agent
+                int new_len = 0;
+                for (int i = 0; i < sol->route_lengths[old_drop_agent]; i++) {
+                    OperationID op = sol->route_ops[old_drop_agent][i];
+                    if (getCustomer(op) == best_customer && getOpType(op) == OP_DROP_OFF) continue;
+                    sol->route_ops[old_drop_agent][new_len++] = op;
+                }
+                sol->route_lengths[old_drop_agent] = new_len;
+                // Remove PICK from pick agent
+                new_len = 0;
+                for (int i = 0; i < sol->route_lengths[old_pick_agent]; i++) {
+                    OperationID op = sol->route_ops[old_pick_agent][i];
+                    if (getCustomer(op) == best_customer && getOpType(op) == OP_PICK_UP) continue;
+                    sol->route_ops[old_pick_agent][new_len++] = op;
+                }
+                sol->route_lengths[old_pick_agent] = new_len;
+            }
+
+            // Insert customer's D+P on target agent at best positions
+            int target_len = sol->route_lengths[best_target];
+            OperationID temp[MAX_ROUTE_LENGTH];
+            for (int i = 0; i < target_len; i++)
+                temp[i] = sol->route_ops[best_target][i];
+
+            int new_target_len = 0;
+            int op_idx = 0;
+            for (int vi = 0; vi < target_len + 2; vi++) {
+                if (vi == best_d_pos) {
+                    sol->route_ops[best_target][new_target_len++] =
+                        makeOperationID(best_customer, OP_DROP_OFF, best_target);
+                } else if (vi == best_p_pos) {
+                    sol->route_ops[best_target][new_target_len++] =
+                        makeOperationID(best_customer, OP_PICK_UP, best_target);
+                } else {
+                    sol->route_ops[best_target][new_target_len++] = temp[op_idx++];
+                }
+            }
+            sol->route_lengths[best_target] = new_target_len;
+
+            // Update agent tracking
+            sol->dropoff_agent[best_customer] = best_target;
+            sol->pickup_agent[best_customer] = best_target;
+
+            // Recompute position tracking for all affected agents
+            int agents_to_update[3];
+            int num_update = 0;
+            agents_to_update[num_update++] = old_drop_agent;
+            if (old_pick_agent != old_drop_agent) agents_to_update[num_update++] = old_pick_agent;
+            if (best_target != old_drop_agent && best_target != old_pick_agent)
+                agents_to_update[num_update++] = best_target;
+
+            for (int ai = 0; ai < num_update; ai++) {
+                int ag = agents_to_update[ai];
+                for (int i = 0; i < sol->route_lengths[ag]; i++) {
+                    int cc = getCustomer(sol->route_ops[ag][i]);
+                    if (getOpType(sol->route_ops[ag][i]) == OP_DROP_OFF)
+                        sol->dropoff_position[cc] = i;
+                    else
+                        sol->pickup_position[cc] = i;
+                }
+            }
+
             updateCompletionTimes(sol, travel_times, processing_times, travel_pitch);
         } else {
             break;  // No improvement found
         }
     }
 }
+
+// ============================================================================
+// PARALLEL LOCAL SEARCH OPERATORS (all threads participate)
+// ============================================================================
+
+// Parallel cross-agent customer relocation (supports cross-agent D/P)
+// Moves entire customers (D+P) from bottleneck agent to lighter agents
+// Handles case where D and P may already be on different agents
+// shared_pickup_ready: [MAX_CUSTOMERS] floats - reused as int* for bottleneck customer list
+// shared_data: [5 * BLOCK_SIZE] floats for reduction arrays
+__device__ void applyCrossAgentExchangeParallel(
+    Solution* sol,
+    const float* travel_times,
+    const float* processing_times,
+    int travel_pitch,
+    int max_iterations,
+    int tid,
+    int num_threads,
+    float* shared_pickup_ready,
+    float* shared_data
+) {
+    // Reuse pickup_ready area for bottleneck customer list
+    int* bottleneck_customers = reinterpret_cast<int*>(shared_pickup_ready);
+
+    // Reduction arrays in shared_data
+    float* s_improvement = shared_data;
+    int* s_customer = reinterpret_cast<int*>(shared_data + BLOCK_SIZE);
+    int* s_target = reinterpret_cast<int*>(shared_data + 2 * BLOCK_SIZE);
+    int* s_d_pos = reinterpret_cast<int*>(shared_data + 3 * BLOCK_SIZE);
+    int* s_p_pos = reinterpret_cast<int*>(shared_data + 4 * BLOCK_SIZE);
+
+    __shared__ int s_bottleneck;
+    __shared__ int s_num_bn_cust;
+    __shared__ float s_ms_before;
+    __shared__ int s_found;
+
+    for (int iter = 0; iter < max_iterations; iter++) {
+        // Thread 0: find bottleneck agent and enumerate customers with ANY op on it
+        if (tid == 0) {
+            s_bottleneck = 0;
+            for (int a = 1; a < d_params.num_agents; a++) {
+                if (sol->completion_times[a] > sol->completion_times[s_bottleneck])
+                    s_bottleneck = a;
+            }
+            s_ms_before = sol->makespan;
+
+            int count = 0;
+            for (int c = 0; c < d_params.num_customers; c++) {
+                // Customer has DROP or PICK on bottleneck agent
+                if (sol->dropoff_agent[c] == s_bottleneck ||
+                    sol->pickup_agent[c] == s_bottleneck)
+                    bottleneck_customers[count++] = c;
+            }
+            s_num_bn_cust = count;
+            s_found = 0;
+        }
+        __syncthreads();
+
+        if (s_num_bn_cust == 0) break;
+
+        // Each thread evaluates different (customer, target_agent) pairs
+        float my_best_impr = 0.0f;
+        int my_best_cust = -1, my_best_tgt = -1;
+        int my_best_d = -1, my_best_p = -1;
+
+        // Thread-local pickup_ready buffer (spills to local memory, ~4KB)
+        float pr[MAX_CUSTOMERS];
+
+        int num_targets = d_params.num_agents - 1;
+        int total_pairs = s_num_bn_cust * num_targets;
+
+        for (int pair_idx = tid; pair_idx < total_pairs; pair_idx += num_threads) {
+            int ci = pair_idx / num_targets;
+            int ti = pair_idx % num_targets;
+
+            int c = bottleneck_customers[ci];
+            int target = (ti < s_bottleneck) ? ti : ti + 1;
+
+            int cur_drop_agent = sol->dropoff_agent[c];
+            int cur_pick_agent = sol->pickup_agent[c];
+
+            // Skip if target is already where both D and P are
+            if (target == cur_drop_agent && target == cur_pick_agent) continue;
+
+            // Compute completion for affected agents WITHOUT this customer's operations
+            // We need residual for:
+            // - cur_drop_agent (without the DROP)
+            // - cur_pick_agent (without the PICK, if different from drop agent)
+            // - target agent (without any ops of this customer, if it happens to have some)
+
+            float residual_drop_agent = FLT_MAX;
+            float residual_pick_agent = FLT_MAX;
+
+            // Simulate drop agent without this customer
+            residual_drop_agent = simulateRouteWithCustomerRemoved(
+                sol, travel_times, processing_times, travel_pitch,
+                cur_drop_agent, c, pr);
+
+            if (cur_pick_agent != cur_drop_agent) {
+                // Also simulate pick agent without this customer's pickup
+                float time = 0.0f;
+                int location = 0;
+                int pick_route_len = sol->route_lengths[cur_pick_agent];
+                int pick_pos = sol->pickup_position[c];
+                for (int i = 0; i < pick_route_len; i++) {
+                    if (i == pick_pos) continue;
+                    OperationID op = sol->route_ops[cur_pick_agent][i];
+                    int oc = getCustomer(op);
+                    int otype = getOpType(op);
+                    time += travel_times[location * travel_pitch + (oc + 1)];
+                    if (otype == OP_PICK_UP) {
+                        time = fmaxf(time, sol->pickup_ready_time[oc]);
+                    }
+                    location = oc + 1;
+                }
+                time += travel_times[location * travel_pitch + 0];
+                residual_pick_agent = time;
+            } else {
+                residual_pick_agent = residual_drop_agent;
+            }
+
+            int target_len = sol->route_lengths[target];
+
+            // Try all valid (d_pos, p_pos) insertion positions on target
+            for (int d = 0; d <= target_len; d++) {
+                for (int p = d + 1; p <= target_len + 1; p++) {
+                    // Limit p to within 10 of d, plus route end
+                    if (p > d + 10 && p < target_len + 1) continue;
+
+                    float tgt_comp = simulateRouteWithCustomerInserted(
+                        sol, travel_times, processing_times, travel_pitch,
+                        target, c, d, p, pr);
+
+                    if (tgt_comp >= FLT_MAX * 0.5f) continue;
+
+                    // Compute new makespan
+                    float new_ms = tgt_comp;
+                    for (int a = 0; a < d_params.num_agents; a++) {
+                        float comp;
+                        if (a == cur_drop_agent) comp = residual_drop_agent;
+                        else if (a == cur_pick_agent && cur_pick_agent != cur_drop_agent)
+                            comp = residual_pick_agent;
+                        else if (a == target) comp = tgt_comp;
+                        else comp = sol->completion_times[a];
+                        new_ms = fmaxf(new_ms, comp);
+                    }
+
+                    float impr = s_ms_before - new_ms;
+                    if (impr > my_best_impr) {
+                        my_best_impr = impr;
+                        my_best_cust = c;
+                        my_best_tgt = target;
+                        my_best_d = d;
+                        my_best_p = p;
+                    }
+                }
+            }
+        }
+
+        // Write per-thread results to shared memory
+        s_improvement[tid] = my_best_impr;
+        s_customer[tid] = my_best_cust;
+        s_target[tid] = my_best_tgt;
+        s_d_pos[tid] = my_best_d;
+        s_p_pos[tid] = my_best_p;
+        __syncthreads();
+
+        // Tree reduction to find global best across all threads
+        for (int stride = num_threads / 2; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                if (s_improvement[tid + stride] > s_improvement[tid]) {
+                    s_improvement[tid] = s_improvement[tid + stride];
+                    s_customer[tid] = s_customer[tid + stride];
+                    s_target[tid] = s_target[tid + stride];
+                    s_d_pos[tid] = s_d_pos[tid + stride];
+                    s_p_pos[tid] = s_p_pos[tid + stride];
+                }
+            }
+            __syncthreads();
+        }
+
+        // Thread 0: apply best relocation if improving
+        if (tid == 0) {
+            if (s_customer[0] >= 0 && s_improvement[0] > 0.001f) {
+                s_found = 1;
+                int best_customer = s_customer[0];
+                int best_target = s_target[0];
+                int best_d_pos = s_d_pos[0];
+                int best_p_pos = s_p_pos[0];
+
+                int old_drop_agent = sol->dropoff_agent[best_customer];
+                int old_pick_agent = sol->pickup_agent[best_customer];
+
+                // Remove customer's operations from their current agents
+                if (old_drop_agent == old_pick_agent) {
+                    // Both on same agent: remove all ops of this customer
+                    int new_len = 0;
+                    for (int i = 0; i < sol->route_lengths[old_drop_agent]; i++) {
+                        if (getCustomer(sol->route_ops[old_drop_agent][i]) != best_customer)
+                            sol->route_ops[old_drop_agent][new_len++] = sol->route_ops[old_drop_agent][i];
+                    }
+                    sol->route_lengths[old_drop_agent] = new_len;
+                } else {
+                    // D and P on different agents: remove each separately
+                    int new_len = 0;
+                    for (int i = 0; i < sol->route_lengths[old_drop_agent]; i++) {
+                        OperationID op = sol->route_ops[old_drop_agent][i];
+                        if (getCustomer(op) == best_customer && getOpType(op) == OP_DROP_OFF)
+                            continue;
+                        sol->route_ops[old_drop_agent][new_len++] = op;
+                    }
+                    sol->route_lengths[old_drop_agent] = new_len;
+
+                    new_len = 0;
+                    for (int i = 0; i < sol->route_lengths[old_pick_agent]; i++) {
+                        OperationID op = sol->route_ops[old_pick_agent][i];
+                        if (getCustomer(op) == best_customer && getOpType(op) == OP_PICK_UP)
+                            continue;
+                        sol->route_ops[old_pick_agent][new_len++] = op;
+                    }
+                    sol->route_lengths[old_pick_agent] = new_len;
+                }
+
+                // Insert D+P on target agent
+                int tgt_len = sol->route_lengths[best_target];
+                OperationID temp[MAX_ROUTE_LENGTH];
+                for (int i = 0; i < tgt_len; i++)
+                    temp[i] = sol->route_ops[best_target][i];
+
+                int new_tgt_len = 0;
+                int op_idx = 0;
+                for (int vi = 0; vi < tgt_len + 2; vi++) {
+                    if (vi == best_d_pos)
+                        sol->route_ops[best_target][new_tgt_len++] =
+                            makeOperationID(best_customer, OP_DROP_OFF, best_target);
+                    else if (vi == best_p_pos)
+                        sol->route_ops[best_target][new_tgt_len++] =
+                            makeOperationID(best_customer, OP_PICK_UP, best_target);
+                    else
+                        sol->route_ops[best_target][new_tgt_len++] = temp[op_idx++];
+                }
+                sol->route_lengths[best_target] = new_tgt_len;
+
+                // Update agent tracking
+                sol->dropoff_agent[best_customer] = best_target;
+                sol->pickup_agent[best_customer] = best_target;
+
+                // Recompute position tracking for ALL affected agents
+                int agents_to_update[3];
+                int num_update = 0;
+                agents_to_update[num_update++] = old_drop_agent;
+                if (old_pick_agent != old_drop_agent)
+                    agents_to_update[num_update++] = old_pick_agent;
+                if (best_target != old_drop_agent && best_target != old_pick_agent)
+                    agents_to_update[num_update++] = best_target;
+
+                for (int ai = 0; ai < num_update; ai++) {
+                    int ag = agents_to_update[ai];
+                    for (int i = 0; i < sol->route_lengths[ag]; i++) {
+                        int cc = getCustomer(sol->route_ops[ag][i]);
+                        if (getOpType(sol->route_ops[ag][i]) == OP_DROP_OFF)
+                            sol->dropoff_position[cc] = i;
+                        else
+                            sol->pickup_position[cc] = i;
+                    }
+                }
+
+                updateCompletionTimes(sol, travel_times, processing_times, travel_pitch);
+            }
+        }
+        __syncthreads();
+
+        if (!s_found) break;
+    }
+}
+
+// Parallel pickup repositioning local search (same-agent + cross-agent)
+// Distributes (customer, target_agent) evaluation across all threads
+// shared_data: [4 * BLOCK_SIZE] floats for reduction arrays
+__device__ void applyPickupRepositioningParallel(
+    Solution* sol,
+    const float* travel_times,
+    const float* processing_times,
+    int travel_pitch,
+    int max_iterations,
+    int tid,
+    int num_threads,
+    float* shared_data
+) {
+    float* s_improvement = shared_data;
+    int* s_customer = reinterpret_cast<int*>(shared_data + BLOCK_SIZE);
+    int* s_new_pos = reinterpret_cast<int*>(shared_data + 2 * BLOCK_SIZE);
+    int* s_tgt_agent = reinterpret_cast<int*>(shared_data + 3 * BLOCK_SIZE);
+
+    __shared__ float s_pr_ms_before;
+    __shared__ int s_pr_found;
+
+    for (int iter = 0; iter < max_iterations; iter++) {
+        if (tid == 0) {
+            s_pr_ms_before = sol->makespan;
+            s_pr_found = 0;
+        }
+        __syncthreads();
+
+        float my_best_impr = 0.0f;
+        int my_best_cust = -1;
+        int my_best_pos = -1;
+        int my_best_tgt = -1;
+
+        // Distribute (customer, target_agent) pairs across threads
+        int total_pairs = d_params.num_customers * d_params.num_agents;
+        for (int idx = tid; idx < total_pairs; idx += num_threads) {
+            int c = idx / d_params.num_agents;
+            int tgt = idx % d_params.num_agents;
+
+            int src_agent = sol->pickup_agent[c];
+            if (src_agent < 0) continue;
+
+            // Only consider pickups on agents near bottleneck
+            if (sol->completion_times[src_agent] < s_pr_ms_before - 100.0f) continue;
+
+            int drop_agent = sol->dropoff_agent[c];
+            int drop_pos = sol->dropoff_position[c];
+            int curr_pick_pos = sol->pickup_position[c];
+            float pickup_ready = sol->pickup_ready_time[c];
+
+            if (tgt == src_agent) {
+                // === Same-agent repositioning ===
+                int route_len = sol->route_lengths[src_agent];
+                int virtual_route_len = route_len - 1;
+                int min_new_pos = (src_agent == drop_agent) ? drop_pos + 1 : 0;
+
+                for (int new_pos = min_new_pos; new_pos <= virtual_route_len; new_pos++) {
+                    int actual_pos = (new_pos >= curr_pick_pos) ? new_pos + 1 : new_pos;
+                    if (actual_pos == curr_pick_pos) continue;
+
+                    float new_completion = computeCompletionWithPickupMoved(
+                        sol, travel_times, processing_times, travel_pitch,
+                        src_agent, c, curr_pick_pos, new_pos);
+
+                    if (new_completion >= FLT_MAX * 0.5f) continue;
+
+                    float new_makespan = new_completion;
+                    for (int a = 0; a < d_params.num_agents; a++) {
+                        if (a != src_agent)
+                            new_makespan = fmaxf(new_makespan, sol->completion_times[a]);
+                    }
+
+                    float impr = s_pr_ms_before - new_makespan;
+                    if (impr > my_best_impr) {
+                        my_best_impr = impr;
+                        my_best_cust = c;
+                        my_best_pos = new_pos;
+                        my_best_tgt = src_agent;  // same agent
+                    }
+                }
+            } else {
+                // === Cross-agent repositioning ===
+                int src_route_len = sol->route_lengths[src_agent];
+                int tgt_route_len = sol->route_lengths[tgt];
+
+                // Compute src_agent completion WITHOUT this pickup
+                float src_new_completion = 0.0f;
+                {
+                    float time = 0.0f;
+                    int location = 0;
+                    for (int i = 0; i < src_route_len; i++) {
+                        if (i == curr_pick_pos) continue;
+                        OperationID op = sol->route_ops[src_agent][i];
+                        int oc = getCustomer(op);
+                        int otype = getOpType(op);
+                        time += travel_times[location * travel_pitch + (oc + 1)];
+                        if (otype == OP_PICK_UP) {
+                            time = fmaxf(time, sol->pickup_ready_time[oc]);
+                        }
+                        location = oc + 1;
+                    }
+                    time += travel_times[location * travel_pitch + 0];
+                    src_new_completion = time;
+                }
+
+                // Try each position on target agent
+                int start_pos = (tgt == drop_agent) ? drop_pos + 1 : 0;
+                for (int pp = start_pos; pp <= tgt_route_len; pp++) {
+                    float tgt_new_completion = computeAgentCompletionWithInsertion(
+                        sol, travel_times, processing_times, travel_pitch,
+                        tgt, c, -1, pp, pickup_ready, nullptr, false);
+
+
+                    if (tgt_new_completion >= FLT_MAX * 0.5f) continue;
+
+                    float new_makespan = 0.0f;
+                    for (int a = 0; a < d_params.num_agents; a++) {
+                        float comp;
+                        if (a == src_agent) comp = src_new_completion;
+                        else if (a == tgt) comp = tgt_new_completion;
+                        else comp = sol->completion_times[a];
+                        new_makespan = fmaxf(new_makespan, comp);
+                    }
+
+                    float impr = s_pr_ms_before - new_makespan;
+                    if (impr > my_best_impr) {
+                        my_best_impr = impr;
+                        my_best_cust = c;
+                        my_best_pos = pp;
+                        my_best_tgt = tgt;
+                    }
+                }
+            }
+        }
+
+        // Store and reduce
+        s_improvement[tid] = my_best_impr;
+        s_customer[tid] = my_best_cust;
+        s_new_pos[tid] = my_best_pos;
+        s_tgt_agent[tid] = my_best_tgt;
+        __syncthreads();
+
+        for (int stride = num_threads / 2; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                if (s_improvement[tid + stride] > s_improvement[tid]) {
+                    s_improvement[tid] = s_improvement[tid + stride];
+                    s_customer[tid] = s_customer[tid + stride];
+                    s_new_pos[tid] = s_new_pos[tid + stride];
+                    s_tgt_agent[tid] = s_tgt_agent[tid + stride];
+                }
+            }
+            __syncthreads();
+        }
+
+        // Thread 0: apply best repositioning
+        if (tid == 0) {
+            if (s_customer[0] >= 0 && s_improvement[0] > 0.001f) {
+                s_pr_found = 1;
+                int best_customer = s_customer[0];
+                int best_new_pos = s_new_pos[0];
+                int best_tgt_agent = s_tgt_agent[0];
+                int src_agent = sol->pickup_agent[best_customer];
+                int old_pos = sol->pickup_position[best_customer];
+
+                // Remove pickup from source agent
+                for (int i = old_pos; i < sol->route_lengths[src_agent] - 1; i++)
+                    sol->route_ops[src_agent][i] = sol->route_ops[src_agent][i + 1];
+                sol->route_lengths[src_agent]--;
+
+                for (int cc = 0; cc < d_params.num_customers; cc++) {
+                    if (sol->dropoff_agent[cc] == src_agent && sol->dropoff_position[cc] > old_pos)
+                        sol->dropoff_position[cc]--;
+                    if (sol->pickup_agent[cc] == src_agent && sol->pickup_position[cc] > old_pos)
+                        sol->pickup_position[cc]--;
+                }
+
+                // Insert at new position on target agent
+                for (int i = sol->route_lengths[best_tgt_agent]; i > best_new_pos; i--)
+                    sol->route_ops[best_tgt_agent][i] = sol->route_ops[best_tgt_agent][i - 1];
+                sol->route_ops[best_tgt_agent][best_new_pos] =
+                    makeOperationID(best_customer, OP_PICK_UP, best_tgt_agent);
+                sol->route_lengths[best_tgt_agent]++;
+
+                for (int cc = 0; cc < d_params.num_customers; cc++) {
+                    if (sol->dropoff_agent[cc] == best_tgt_agent && sol->dropoff_position[cc] >= best_new_pos)
+                        sol->dropoff_position[cc]++;
+                    if (sol->pickup_agent[cc] == best_tgt_agent && sol->pickup_position[cc] >= best_new_pos)
+                        sol->pickup_position[cc]++;
+                }
+                sol->pickup_agent[best_customer] = best_tgt_agent;
+                sol->pickup_position[best_customer] = best_new_pos;
+
+                updateCompletionTimes(sol, travel_times, processing_times, travel_pitch);
+            }
+        }
+        __syncthreads();
+
+        if (!s_pr_found) break;
+    }
+}
+
+// Drop-only repositioning: Move just the DROP to a different agent
+// This creates asymmetry needed for cross-agent pickups to be feasible
+// When DROP moves from A to B:
+//   - Agent A now has fewer DROPs than PICKs (can't happen on valid route)
+//   - Agent B now has more DROPs than PICKs (creates room for cross-agent pickup)
+// So we must move DROP and PICK together, but to DIFFERENT target agents:
+//   - Move DROP from A to B
+//   - Move PICK from A to C (or keep on A)
+// This is complex. Simpler approach: move DROP to target, then PICK follows naturally
+// via applyPickupRepositioningParallel which can now find feasible cross-agent positions.
+//
+// Actually, the constraint is: each route must have equal DROPs and PICKs for inventory
+// to return to K at the end. So we CAN'T just move the DROP without the PICK.
+//
+// The only way to enable cross-agent is to insert D and P on different agents FROM THE START.
+// This requires modifying the REPAIR phase to allow asymmetric insertion.
+//
+// New approach: In repair, when inserting customer c:
+//   1. Find best (agent_d, pos_d) for DROP
+//   2. Insert DROP there, decrementing agent_d's inventory at that point
+//   3. Find best (agent_p, pos_p) for PICK across ALL agents
+//      - If agent_p == agent_d and pos_p > pos_d, feasible (same-agent)
+//      - If agent_p != agent_d, feasible only if agent_p has inventory < K at pos_p
+//   4. The key insight: after inserting DROP on agent_d, agent_d's inventory profile changes.
+//      Before pos_d: unchanged. At and after pos_d: -1 from current.
+//      So agent_d now has room for an extra PICK from pos_d onwards!
+//
+// This means cross-agent PICK should target the SAME agent as DROP, just at a different position.
+// But that's same-agent, not cross-agent.
+//
+// For TRUE cross-agent (PICK on different agent), that agent needs pre-existing asymmetry.
+// Pre-existing asymmetry can only come from earlier cross-agent moves.
+// It's a chicken-and-egg problem.
+//
+// Solution: Use destroy-repair with regret-based insertion that considers cross-agent.
+// Or, modify initial solution to build asymmetric routes.
+//
+// For now, skip DROP repositioning as it doesn't help directly.
 
 // ============================================================================
 // GPU-PARALLEL REPAIR OPERATORS
@@ -1459,8 +2250,8 @@ float computeCompletionWithInsertion(
     return time;
 }
 
-// Makespan-aware insertion with flexible pickup placement
-// Tries multiple (drop_pos, pick_pos) combinations and chooses best makespan
+// Makespan-aware insertion with cross-agent pickup support
+// Tries all (drop_agent, drop_pos, pick_agent, pick_pos) combinations
 __device__ __forceinline__
 void makespanAwareInsertion(
     Solution* sol,
@@ -1475,63 +2266,96 @@ void makespanAwareInsertion(
 ) {
     int num_agents = d_params.num_agents;
 
-    // Find current makespan
-    float current_makespan = 0.0f;
-    for (int a = 0; a < num_agents; a++) {
-        current_makespan = fmaxf(current_makespan, sol->completion_times[a]);
-    }
-
     // Track best insertion found
     float best_new_makespan = FLT_MAX;
-    int best_agent = 0;
-    int best_drop = 0;
-    int best_pick = 1;
+    int best_da = 0;
+    int best_dp = 0;
+    int best_pa = 0;
+    int best_pp = 1;
 
-    // Try each agent
-    for (int agent = 0; agent < num_agents; agent++) {
-        int route_len = sol->route_lengths[agent];
+    // Try each drop agent
+    for (int da = 0; da < num_agents; da++) {
+        int drop_route_len = sol->route_lengths[da];
 
         // Try each drop position
-        for (int dp = 0; dp <= route_len; dp++) {
-            // Try each pickup position after drop
-            // Limit search to reduce complexity: try positions dp+1, dp+2, ..., min(dp+4, route_len+1), and end
-            for (int pp = dp + 1; pp <= route_len + 1; pp++) {
-                // Skip some middle positions if route is long (optimization)
-                if (pp > dp + 3 && pp < route_len + 1) continue;
+        for (int dp = 0; dp <= drop_route_len; dp++) {
+            // Quick feasibility: check inventory at drop position
+            float drop_feas = computeDropInsertionCost(
+                sol, travel_times, travel_pitch, da, dp, customer);
+            if (drop_feas >= FLT_MAX * 0.5f) continue;
 
-                float pickup_ready;
-                float new_completion = computeCompletionWithInsertion(
-                    sol, travel_times, processing_times, travel_pitch,
-                    agent, customer, dp, pp, &pickup_ready);
+            // Compute drop agent completion and drop time
+            float drop_time_out = 0.0f;
+            float new_drop_completion = computeAgentCompletionWithInsertion(
+                sol, travel_times, processing_times, travel_pitch,
+                da, customer, dp, -1, 0.0f, &drop_time_out, false);
+            if (new_drop_completion >= FLT_MAX * 0.5f) continue;
 
-                if (new_completion >= FLT_MAX * 0.5f) continue;  // Infeasible
+            float pickup_ready = drop_time_out + processing_times[customer];
 
-                // Compute new makespan
-                float new_makespan = new_completion;
-                for (int a = 0; a < num_agents; a++) {
-                    if (a != agent) {
-                        new_makespan = fmaxf(new_makespan, sol->completion_times[a]);
+            // Try each pickup agent
+            for (int pa = 0; pa < num_agents; pa++) {
+                int pick_route_len = sol->route_lengths[pa];
+                int extra = (pa == da) ? 1 : 0;
+                int start_pos = (pa == da) ? dp + 1 : 0;
+                int end_pos = pick_route_len + extra;
+
+                for (int pp = start_pos; pp <= end_pos; pp++) {
+                    // Skip some middle positions if route is very long (>20)
+                    // Keep pruning light to ensure good cross-agent positions are found
+                    if (pa == da && end_pos > 20 && pp > dp + 6 && pp < end_pos - 3) continue;
+                    // No pruning for cross-agent - always evaluate all positions
+                    // if (pa != da && end_pos > 20 && pp > 6 && pp < end_pos - 3) continue;
+
+                    float new_pick_completion;
+                    if (pa == da) {
+                        // Same agent: evaluate with both D and P
+                        new_pick_completion = computeAgentCompletionWithInsertion(
+                            sol, travel_times, processing_times, travel_pitch,
+                            da, customer, dp, pp, pickup_ready, nullptr, false);
+                    } else {
+                        // Cross-agent: evaluate pickup only on pick agent
+                        new_pick_completion = computeAgentCompletionWithInsertion(
+                            sol, travel_times, processing_times, travel_pitch,
+                            pa, customer, -1, pp, pickup_ready, nullptr, false);
                     }
-                }
+                    if (new_pick_completion >= FLT_MAX * 0.5f) continue;
 
-                // Prefer insertions that don't increase makespan
-                if (new_makespan < best_new_makespan) {
-                    best_new_makespan = new_makespan;
-                    best_agent = agent;
-                    best_drop = dp;
-                    best_pick = pp;
+                    // Compute new makespan
+                    float new_makespan = 0.0f;
+                    for (int a = 0; a < num_agents; a++) {
+                        float comp;
+                        if (a == da && a == pa) {
+                            comp = new_pick_completion;  // includes both
+                        } else if (a == da) {
+                            comp = new_drop_completion;
+                        } else if (a == pa) {
+                            comp = new_pick_completion;
+                        } else {
+                            comp = sol->completion_times[a];
+                        }
+                        new_makespan = fmaxf(new_makespan, comp);
+                    }
+
+                    if (new_makespan < best_new_makespan) {
+                        best_new_makespan = new_makespan;
+                        best_da = da;
+                        best_dp = dp;
+                        best_pa = pa;
+                        best_pp = pp;
+                    }
                 }
             }
         }
     }
 
-    *out_drop_agent = best_agent;
-    *out_drop_pos = best_drop;
-    *out_pick_agent = best_agent;  // Same agent (cross-agent via periodic exchange)
-    *out_pick_pos = best_pick;
+    *out_drop_agent = best_da;
+    *out_drop_pos = best_dp;
+    *out_pick_agent = best_pa;
+    *out_pick_pos = best_pp;
 }
 
-// Fast nearest insertion: finds cheapest drop position, pick immediately after
+// Fast nearest insertion: finds cheapest drop position, then best pickup across ALL agents
 __device__ __forceinline__
 void fastNearestInsertion(
     Solution* sol,
@@ -1553,9 +2377,9 @@ void fastNearestInsertion(
         current_makespan = fmaxf(current_makespan, sol->completion_times[a]);
     }
 
-    float best_cost = FLT_MAX;
-    int best_agent = 0;
-    int best_drop = 0;
+    float best_drop_cost = FLT_MAX;
+    int best_drop_agent = 0;
+    int best_drop_pos = 0;
 
     // Find minimum completion for load balancing reference
     float min_completion = FLT_MAX;
@@ -1563,6 +2387,7 @@ void fastNearestInsertion(
         min_completion = fminf(min_completion, sol->completion_times[a]);
     }
 
+    // Step 1: Find best drop position across all agents
     for (int agent = 0; agent < num_agents; agent++) {
         int route_len = sol->route_lengths[agent];
         float completion = sol->completion_times[agent];
@@ -1587,21 +2412,419 @@ void fastNearestInsertion(
 
             float total_cost = drop_delta + makespan_penalty;
 
-            if (total_cost < best_cost) {
-                best_cost = total_cost;
-                best_agent = agent;
-                best_drop = dp;
+            if (total_cost < best_drop_cost) {
+                best_drop_cost = total_cost;
+                best_drop_agent = agent;
+                best_drop_pos = dp;
             }
         }
     }
 
-    *out_drop_agent = best_agent;
-    *out_drop_pos = best_drop;
-    *out_pick_agent = best_agent;
-    *out_pick_pos = best_drop + 1;
+    // Step 2: Estimate drop time for pickup_ready calculation
+    float drop_time = estimateDropTime(sol, travel_times, travel_pitch,
+                                        best_drop_agent, best_drop_pos, customer);
+    float pickup_ready = drop_time + processing_times[customer];
+
+    // Step 3: Find best pickup position across ALL agents
+    float best_pick_cost = FLT_MAX;
+    int best_pick_agent = best_drop_agent;
+    int best_pick_pos = best_drop_pos + 1;  // default: same agent after drop
+
+    for (int pa = 0; pa < num_agents; pa++) {
+        int route_len = sol->route_lengths[pa];
+        float completion = sol->completion_times[pa];
+
+        // For same agent as drop: account for the extra position from drop insertion
+        int extra = (pa == best_drop_agent) ? 1 : 0;
+        int start_pos = (pa == best_drop_agent) ? best_drop_pos + 1 : 0;
+
+        // Pickup makespan penalty: prefer agents with more slack
+        float pick_gap = completion - min_completion;
+        float pick_penalty = pick_gap * 0.2f;
+        if (completion >= current_makespan - 10.0f) {
+            pick_penalty += 50.0f;  // lighter penalty for pickup than drop
+        }
+
+        // Track inventory at each position to check feasibility
+        // For same-agent: the DROP we're inserting decrements inventory
+        // For cross-agent: we're only inserting a PICK, need inventory < K at that position
+        int inventory_at_pos[MAX_ROUTE_LENGTH + 2];
+        int inv = d_params.resources_per_agent;
+        inventory_at_pos[0] = inv;
+        for (int i = 0; i < route_len; i++) {
+            OperationID op = sol->route_ops[pa][i];
+            if (getOpType(op) == OP_DROP_OFF) inv--;
+            else inv++;
+            inventory_at_pos[i + 1] = inv;
+        }
+        inventory_at_pos[route_len + 1] = inv;  // after all ops
+
+        for (int pp = start_pos; pp <= route_len + extra; pp++) {
+            // Check inventory feasibility at this specific position
+            int inv_at_insert;
+            if (pa == best_drop_agent) {
+                // Same agent: we've already inserted DROP at best_drop_pos
+                // Positions before drop: same as original
+                // Position at drop: inventory decremented
+                // Positions after drop: inventory decremented by 1 from original
+                if (pp <= best_drop_pos) {
+                    // Shouldn't happen (start_pos = drop_pos + 1)
+                    continue;
+                } else {
+                    // After drop insertion, inventory is original - 1
+                    int orig_pos = pp - 1;  // position in original route
+                    if (orig_pos <= route_len) {
+                        inv_at_insert = inventory_at_pos[orig_pos] - 1;  // -1 for the DROP we inserted
+                    } else {
+                        inv_at_insert = inventory_at_pos[route_len] - 1;
+                    }
+                }
+            } else {
+                // Cross-agent: just check inventory at this position in original route
+                if (pp <= route_len) {
+                    inv_at_insert = inventory_at_pos[pp];
+                } else {
+                    inv_at_insert = inventory_at_pos[route_len];
+                }
+            }
+
+            // Pickup needs inventory < K (room to increment)
+            if (inv_at_insert >= d_params.resources_per_agent) {
+                continue;  // Can't insert pickup here
+            }
+            // Compute travel delta for pickup insertion
+            int pick_pred, pick_succ;
+            if (pa == best_drop_agent) {
+                // Same agent: account for the inserted drop operation
+                // Virtual route: [0..drop_pos-1] DROP [drop_pos..route_len-1]
+                if (pp == best_drop_pos + 1) {
+                    // Pick right after drop
+                    pick_pred = cust_loc;  // predecessor is the drop we just inserted
+                    pick_succ = (best_drop_pos < route_len) ?
+                        getCustomer(sol->route_ops[pa][best_drop_pos]) + 1 : 0;
+                } else if (pp <= best_drop_pos) {
+                    // Not reachable (start_pos = drop_pos + 1 for same agent)
+                    continue;
+                } else {
+                    // After drop: positions shifted by 1
+                    int orig_idx = pp - 1;  // original route index (before drop insertion)
+                    pick_pred = (orig_idx > 0 && orig_idx - 1 < route_len) ?
+                        getCustomer(sol->route_ops[pa][orig_idx - 1]) + 1 :
+                        ((orig_idx == best_drop_pos + 1) ? cust_loc :
+                        ((orig_idx > 0) ? getCustomer(sol->route_ops[pa][orig_idx - 1]) + 1 : 0));
+                    pick_succ = (orig_idx < route_len) ?
+                        getCustomer(sol->route_ops[pa][orig_idx]) + 1 : 0;
+
+                    // Simplified: just use the actual predecessor/successor in virtual route
+                    if (pp - 1 == best_drop_pos) {
+                        pick_pred = cust_loc;  // predecessor is the dropped customer
+                    } else if (pp - 1 > best_drop_pos) {
+                        pick_pred = getCustomer(sol->route_ops[pa][pp - 2]) + 1;
+                    } else {
+                        pick_pred = (pp > 0) ? getCustomer(sol->route_ops[pa][pp - 1]) + 1 : 0;
+                    }
+                    if (pp - 1 < route_len) {
+                        pick_succ = getCustomer(sol->route_ops[pa][pp - 1]) + 1;
+                    } else {
+                        pick_succ = 0;  // depot
+                    }
+                }
+            } else {
+                // Different agent: simple, no drop modification
+                pick_pred = (pp > 0) ? getCustomer(sol->route_ops[pa][pp - 1]) + 1 : 0;
+                pick_succ = (pp < route_len) ? getCustomer(sol->route_ops[pa][pp]) + 1 : 0;
+            }
+
+            float pick_old = travel_times[pick_pred * travel_pitch + pick_succ];
+            float pick_new = travel_times[pick_pred * travel_pitch + cust_loc] +
+                             travel_times[cust_loc * travel_pitch + pick_succ];
+            float pick_delta = pick_new - pick_old;
+
+            float total_pick_cost = pick_delta + pick_penalty;
+
+            if (total_pick_cost < best_pick_cost) {
+                best_pick_cost = total_pick_cost;
+                best_pick_agent = pa;
+                best_pick_pos = pp;
+            }
+        }
+    }
+
+    *out_drop_agent = best_drop_agent;
+    *out_drop_pos = best_drop_pos;
+    *out_pick_agent = best_pick_agent;
+    *out_pick_pos = best_pick_pos;
 }
 
-// GPU-parallel greedy repair: uses fast insertion + periodic makespan-aware refinement
+// Helper: insert only the DROP for a customer
+__device__ void insertDropOnly(
+    Solution* sol,
+    int customer,
+    int drop_agent,
+    int drop_pos
+) {
+    int drop_route_len = sol->route_lengths[drop_agent];
+
+    // Shift operations right
+    for (int i = drop_route_len; i > drop_pos; i--) {
+        sol->route_ops[drop_agent][i] = sol->route_ops[drop_agent][i - 1];
+    }
+
+    // Insert drop
+    sol->route_ops[drop_agent][drop_pos] = makeOperationID(customer, OP_DROP_OFF, drop_agent);
+    sol->route_lengths[drop_agent]++;
+
+    // Update positions
+    for (int c = 0; c < d_params.num_customers; c++) {
+        if (sol->dropoff_agent[c] == drop_agent && sol->dropoff_position[c] >= drop_pos) {
+            sol->dropoff_position[c]++;
+        }
+        if (sol->pickup_agent[c] == drop_agent && sol->pickup_position[c] >= drop_pos) {
+            sol->pickup_position[c]++;
+        }
+    }
+
+    sol->dropoff_agent[customer] = drop_agent;
+    sol->dropoff_position[customer] = drop_pos;
+    sol->pickup_agent[customer] = -1;  // Not yet assigned
+    sol->pickup_position[customer] = -1;
+}
+
+// Helper: insert only the PICK for a customer (DROP already inserted)
+__device__ void insertPickOnly(
+    Solution* sol,
+    int customer,
+    int pick_agent,
+    int pick_pos
+) {
+    int pick_route_len = sol->route_lengths[pick_agent];
+
+    // Shift operations right
+    for (int i = pick_route_len; i > pick_pos; i--) {
+        sol->route_ops[pick_agent][i] = sol->route_ops[pick_agent][i - 1];
+    }
+
+    // Insert pick
+    sol->route_ops[pick_agent][pick_pos] = makeOperationID(customer, OP_PICK_UP, pick_agent);
+    sol->route_lengths[pick_agent]++;
+
+    // Update positions
+    for (int c = 0; c < d_params.num_customers; c++) {
+        if (sol->dropoff_agent[c] == pick_agent && sol->dropoff_position[c] >= pick_pos) {
+            sol->dropoff_position[c]++;
+        }
+        if (sol->pickup_agent[c] == pick_agent && sol->pickup_position[c] >= pick_pos) {
+            sol->pickup_position[c]++;
+        }
+    }
+
+    sol->pickup_agent[customer] = pick_agent;
+    sol->pickup_position[customer] = pick_pos;
+}
+
+// Find best DROP position (travel cost + makespan penalty + optional noise)
+__device__ void findBestDropPosition(
+    Solution* sol,
+    const float* travel_times,
+    int travel_pitch,
+    int customer,
+    int* out_agent,
+    int* out_pos,
+    float noise_level = 0.0f,
+    XorShift128* rng = nullptr
+) {
+    int cust_loc = customer + 1;
+    int num_agents = d_params.num_agents;
+
+    float current_makespan = 0.0f;
+    float min_completion = FLT_MAX;
+    for (int a = 0; a < num_agents; a++) {
+        current_makespan = fmaxf(current_makespan, sol->completion_times[a]);
+        min_completion = fminf(min_completion, sol->completion_times[a]);
+    }
+
+    float best_cost = FLT_MAX;
+    int best_agent = 0, best_pos = 0;
+
+    for (int agent = 0; agent < num_agents; agent++) {
+        int route_len = sol->route_lengths[agent];
+        float completion = sol->completion_times[agent];
+
+        float gap = completion - min_completion;
+        float penalty = gap * 0.2f;
+        if (completion >= current_makespan - 10.0f) penalty += 100.0f;
+
+        // Track inventory at each position to check feasibility
+        int inventory = d_params.resources_per_agent;
+
+        for (int dp = 0; dp <= route_len; dp++) {
+            // Check inventory feasibility at this insertion point
+            if (inventory > 0) {
+                int pred = (dp > 0) ? getCustomer(sol->route_ops[agent][dp-1]) + 1 : 0;
+                int succ = (dp < route_len) ? getCustomer(sol->route_ops[agent][dp]) + 1 : 0;
+
+                float old_travel = travel_times[pred * travel_pitch + succ];
+                float new_travel = travel_times[pred * travel_pitch + cust_loc] +
+                                   travel_times[cust_loc * travel_pitch + succ];
+                float cost = (new_travel - old_travel) + penalty;
+
+                // Add noise for exploration diversity
+                if (noise_level > 0.0f && rng) {
+                    cost += noise_level * (rng->nextFloat() - 0.5f) * 2.0f;
+                }
+
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    best_agent = agent;
+                    best_pos = dp;
+                }
+            }
+
+            // Update inventory after this position's operation
+            if (dp < route_len) {
+                int type = getOpType(sol->route_ops[agent][dp]);
+                inventory += (type == OP_PICK_UP) ? 1 : -1;
+            }
+        }
+    }
+
+    *out_agent = best_agent;
+    *out_pos = best_pos;
+}
+
+// Find best PICK position across all agents
+__device__ void findBestPickPosition(
+    Solution* sol,
+    const float* travel_times,
+    const float* processing_times,
+    int travel_pitch,
+    int customer,
+    float pickup_ready,
+    int* out_agent,
+    int* out_pos,
+    float noise_level = 0.0f,
+    XorShift128* rng = nullptr
+) {
+    int cust_loc = customer + 1;
+    int num_agents = d_params.num_agents;
+    int drop_agent = sol->dropoff_agent[customer];
+    int drop_pos = sol->dropoff_position[customer];
+
+    float current_makespan = 0.0f;
+    int bottleneck_agent = 0;
+    for (int a = 0; a < num_agents; a++) {
+        if (sol->completion_times[a] > current_makespan) {
+            current_makespan = sol->completion_times[a];
+            bottleneck_agent = a;
+        }
+    }
+
+    float best_cost = FLT_MAX;
+    int best_agent = drop_agent;
+    int best_pos = drop_pos + 1;
+
+    for (int pa = 0; pa < num_agents; pa++) {
+        int route_len = sol->route_lengths[pa];
+        float completion = sol->completion_times[pa];
+
+        int start_pos = (pa == drop_agent) ? drop_pos + 1 : 0;
+
+        // Track inventory at each position for feasibility check
+        int inventory = d_params.resources_per_agent;
+        for (int i = 0; i < start_pos; i++) {
+            int type = getOpType(sol->route_ops[pa][i]);
+            inventory += (type == OP_PICK_UP) ? 1 : -1;
+        }
+
+        for (int pp = start_pos; pp <= route_len; pp++) {
+            // Check inventory feasibility: need room for pickup (inventory < max)
+            if (inventory >= d_params.resources_per_agent) {
+                // Update inventory and skip this position
+                if (pp < route_len) {
+                    int type = getOpType(sol->route_ops[pa][pp]);
+                    inventory += (type == OP_PICK_UP) ? 1 : -1;
+                }
+                continue;
+            }
+
+            // Compute insertion travel cost
+            int pred, succ;
+            if (pp > 0) {
+                pred = getCustomer(sol->route_ops[pa][pp-1]) + 1;
+            } else {
+                pred = 0;
+            }
+            if (pp < route_len) {
+                succ = getCustomer(sol->route_ops[pa][pp]) + 1;
+            } else {
+                succ = 0;
+            }
+
+            float old_travel = travel_times[pred * travel_pitch + succ];
+            float new_travel = travel_times[pred * travel_pitch + cust_loc] +
+                               travel_times[cust_loc * travel_pitch + succ];
+            float travel_delta = new_travel - old_travel;
+
+            // Estimate new completion time for this agent after inserting pickup
+            // Simple estimate: completion + travel_delta + wait time for pickup_ready
+            float earliest_arrival = completion;  // Rough: agent's route hasn't changed except for pickup
+            if (pp == route_len) {
+                // Inserting at end, before return to depot
+                earliest_arrival = completion - travel_times[pred * travel_pitch + 0];  // Subtract depot return
+                earliest_arrival += new_travel;  // Add pickup detour
+            } else {
+                // Inserting in middle - rough estimate: add travel delta
+                earliest_arrival = completion + travel_delta;
+            }
+
+            // Wait for pickup_ready if needed
+            float pickup_time = fmaxf(earliest_arrival, pickup_ready);
+            float new_completion = pickup_time + travel_times[cust_loc * travel_pitch + 0];  // + return to depot (rough)
+            if (pp < route_len) {
+                new_completion = completion + travel_delta;  // More accurate for mid-route
+            }
+
+            // MAKESPAN COST: What matters is how this affects the overall makespan
+            float new_makespan;
+            if (pa == bottleneck_agent) {
+                // Adding to bottleneck directly increases makespan
+                new_makespan = completion + travel_delta;
+            } else {
+                // Adding to non-bottleneck: only matters if it becomes new bottleneck
+                float agent_new_completion = completion + travel_delta;
+                new_makespan = fmaxf(current_makespan, agent_new_completion);
+            }
+
+            // Cost = makespan impact + small travel tiebreaker
+            float cost = (new_makespan - current_makespan) + travel_delta * 0.01f;
+
+            // Add noise for exploration diversity
+            if (noise_level > 0.0f && rng) {
+                cost += noise_level * (rng->nextFloat() - 0.5f) * 2.0f;
+            }
+
+            if (cost < best_cost) {
+                best_cost = cost;
+                best_agent = pa;
+                best_pos = pp;
+            }
+
+            // Update inventory after this position's operation
+            if (pp < route_len) {
+                int type = getOpType(sol->route_ops[pa][pp]);
+                inventory += (type == OP_PICK_UP) ? 1 : -1;
+            }
+        }
+    }
+
+    *out_agent = best_agent;
+    *out_pos = best_pos;
+}
+
+// Fast greedy repair: insert D+P per customer using fast heuristic cost functions.
+// Interleaves D+P for each customer to maintain proper inventory throughout.
+// Supports cross-agent pickups (findBestPickPosition searches all agents).
+// Uses noise injection for diverse neighborhood exploration.
 __device__ void repairGreedyParallel(
     Solution* sol,
     RemovedBank* removed,
@@ -1611,24 +2834,58 @@ __device__ void repairGreedyParallel(
     int tid,
     int num_threads,
     float* shared_costs,
-    int* shared_data
+    int* shared_data,
+    XorShift128* rng = nullptr
 ) {
     while (removed->count > 0) {
         int num_customers = removed->count;
 
         if (tid == 0) {
+            int customers_to_insert[MAX_CUSTOMERS];
+
+            // Copy customer list
             for (int i = 0; i < num_customers; i++) {
-                int customer = removed->customer_ids[i];
-                int drop_agent, drop_pos, pick_agent, pick_pos;
-
-                // Use fast insertion for speed
-                fastNearestInsertion(sol, travel_times, processing_times, travel_pitch, customer,
-                                     &drop_agent, &drop_pos, &pick_agent, &pick_pos);
-
-                insertCustomer(sol, customer, drop_agent, drop_pos, pick_agent, pick_pos);
+                customers_to_insert[i] = removed->customer_ids[i];
             }
 
-            updateCompletionTimes(sol, travel_times, processing_times, travel_pitch);
+            // Compute noise level based on max travel time (scale-independent)
+            // Noise helps explore diverse neighborhoods in large instances
+            float noise_level = 0.0f;
+            if (rng) {
+                // Find approximate average travel cost for scaling
+                float max_completion = 0.0f;
+                for (int a = 0; a < d_params.num_agents; a++) {
+                    max_completion = fmaxf(max_completion, sol->completion_times[a]);
+                }
+                // Noise magnitude: ~5% of average per-customer cost
+                noise_level = max_completion / d_params.num_customers * 0.1f;
+            }
+
+            // Insert each customer's D+P together before moving to next
+            for (int i = 0; i < num_customers; i++) {
+                int customer = customers_to_insert[i];
+
+                // Find and insert best DROP position
+                int drop_agent, drop_pos;
+                findBestDropPosition(sol, travel_times, travel_pitch, customer,
+                                     &drop_agent, &drop_pos, noise_level, rng);
+                insertDropOnly(sol, customer, drop_agent, drop_pos);
+
+                // Update timing to get correct pickup_ready_time
+                updateCompletionTimes(sol, travel_times, processing_times, travel_pitch);
+
+                // Find and insert best PICK position (searches all agents)
+                float pickup_ready = sol->pickup_ready_time[customer];
+                int pick_agent, pick_pos;
+                findBestPickPosition(sol, travel_times, processing_times, travel_pitch,
+                                     customer, pickup_ready, &pick_agent, &pick_pos,
+                                     noise_level, rng);
+                insertPickOnly(sol, customer, pick_agent, pick_pos);
+
+                // Update timing for next customer
+                updateCompletionTimes(sol, travel_times, processing_times, travel_pitch);
+            }
+
             removed->count = 0;
         }
         __syncthreads();
@@ -1648,18 +2905,46 @@ __device__ void applyRepairOperatorParallel(
     int operator_id,
     int tid,
     int num_threads,
-    float* shared_mem
+    float* shared_mem,
+    XorShift128* rng = nullptr
 ) {
-    // Use shared memory for parallel evaluation
-    float* shared_costs = shared_mem;
-    int* shared_data = reinterpret_cast<int*>(shared_mem + BLOCK_SIZE);
-
-    // All operators use parallel greedy for now (most important for performance)
-    repairGreedyParallel(sol, removed, travel_times, processing_times,
-                         travel_pitch, tid, num_threads, shared_costs, shared_data);
-
-    // Cross-agent exchange disabled - too expensive for every repair
-    // Instead, controlled by main loop to run periodically
+    // For small instances, use correct single-threaded repair operators with
+    // full route simulation (findBestInsertion + insertCustomer). These insert
+    // D+P together with proper inventory tracking and makespan optimization.
+    // For large instances, use the fast interleaved heuristic.
+    if (d_params.num_customers <= 100) {
+        if (tid == 0) {
+            bool makespan_bias = true;
+            switch (operator_id) {
+                case REPAIR_GREEDY:
+                    repairGreedy(sol, removed, travel_times, processing_times,
+                                 travel_pitch, makespan_bias);
+                    break;
+                case REPAIR_REGRET2:
+                    repairRegretK(sol, removed, travel_times, processing_times,
+                                  travel_pitch, 2, makespan_bias);
+                    break;
+                case REPAIR_REGRET3:
+                    repairRegretK(sol, removed, travel_times, processing_times,
+                                  travel_pitch, 3, makespan_bias);
+                    break;
+                case REPAIR_REGRETM:
+                    repairRegretK(sol, removed, travel_times, processing_times,
+                                  travel_pitch, d_params.num_agents, makespan_bias);
+                    break;
+                default:
+                    repairGreedy(sol, removed, travel_times, processing_times,
+                                 travel_pitch, makespan_bias);
+                    break;
+            }
+        }
+    } else {
+        // Fast interleaved D+P repair for large instances with noise for exploration
+        float* shared_costs = shared_mem;
+        int* shared_data = reinterpret_cast<int*>(shared_mem + BLOCK_SIZE);
+        repairGreedyParallel(sol, removed, travel_times, processing_times,
+                             travel_pitch, tid, num_threads, shared_costs, shared_data, rng);
+    }
     __syncthreads();
 }
 

@@ -188,6 +188,8 @@ struct ALNSSolver::Impl {
         }
 
         stats.initial_makespan = initial.makespan;
+
+        // GPU initial evaluation verified to match CPU (debug check removed)
     }
 
     void convertToGPUSolution(const SolutionCPU& cpu_sol, const Problem& problem,

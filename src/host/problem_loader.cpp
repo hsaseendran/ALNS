@@ -240,14 +240,15 @@ bool SolutionCPU::validate(const Problem& problem) const {
     std::vector<bool> picked(problem.num_customers, false);
     std::vector<float> dropoff_times(problem.num_customers, -1.0f);
 
+    // PASS 1: Collect all DROPs and their times (needed for cross-agent pickup validation)
     for (const auto& route : routes) {
-        int inventory = problem.resources_per_agent;
-        int location = 0;  // Start at depot
+        int location = 0;
         float time = 0.0f;
+        int inventory = problem.resources_per_agent;
 
         for (const auto& op : route.operations) {
             int customer = op.customer;
-            float travel = problem.getTravel(location, customer + 1);  // +1 because depot is 0
+            float travel = problem.getTravel(location, customer + 1);
             time += travel;
 
             if (op.type == 0) {  // DROP_OFF
@@ -262,6 +263,27 @@ bool SolutionCPU::validate(const Problem& problem) const {
                 inventory--;
                 dropped[customer] = true;
                 dropoff_times[customer] = time;
+            } else {
+                inventory++;  // Track inventory for validation
+            }
+
+            location = customer + 1;
+        }
+    }
+
+    // PASS 2: Validate all PICKs (now all dropoff_times are known)
+    for (const auto& route : routes) {
+        int inventory = problem.resources_per_agent;
+        int location = 0;
+        float time = 0.0f;
+
+        for (const auto& op : route.operations) {
+            int customer = op.customer;
+            float travel = problem.getTravel(location, customer + 1);
+            time += travel;
+
+            if (op.type == 0) {  // DROP_OFF
+                inventory--;
             } else {  // PICK_UP
                 if (inventory >= problem.resources_per_agent) {
                     std::cerr << "Inventory overflow at customer " << (customer + 1) << std::endl;

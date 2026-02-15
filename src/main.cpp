@@ -323,8 +323,18 @@ int main(int argc, char* argv[]) {
             instance_name = instance_name.substr(0, matrix_pos);
         }
 
+        // Recompute accurate timing from route structure
+        // GPU only tracks makespan/completion_times, not per-operation scheduled times
+        vrp_rpd::SolutionCPU timed_solution = recomputeTiming(solution, problem);
+
+        // Verify GPU and CPU timing match
+        if (std::abs(solution.makespan - timed_solution.makespan) > 1.0f) {
+            std::cout << "\nWARNING: GPU/CPU timing mismatch! GPU="
+                      << solution.makespan << " CPU=" << timed_solution.makespan << std::endl;
+        }
+
         // Save solution to file in JSON format
-        saveSolutionJSON(output_file, solution, problem, stats,
+        saveSolutionJSON(output_file, timed_solution, problem, stats,
                          instance_name, num_agents, resources_per_agent);
 
         return 0;

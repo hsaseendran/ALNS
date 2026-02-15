@@ -13,7 +13,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # CUDA architecture - optimize for A100/H100
-set(CMAKE_CUDA_ARCHITECTURES 80 90)
+set(CMAKE_CUDA_ARCHITECTURES 80 89 90)
 
 # Compiler flags
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG -march=native")

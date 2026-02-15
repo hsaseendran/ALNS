@@ -13,7 +13,7 @@
 constexpr int MAX_CUSTOMERS = 1024;
 constexpr int MAX_AGENTS = 32;
 constexpr int MAX_OPERATIONS = 2048;  // 2 * MAX_CUSTOMERS
-constexpr int MAX_ROUTE_LENGTH = 256;
+constexpr int MAX_ROUTE_LENGTH = 512;
 constexpr int WARP_SIZE = 32;
 constexpr int BLOCK_SIZE = 256;
 constexpr int SOLUTIONS_PER_GPU = 32;
@@ -25,8 +25,8 @@ constexpr float SCORE_ACCEPTED = 13.0f;      // sigma_3
 constexpr float SCORE_REJECTED = 0.0f;
 constexpr float REACTION_FACTOR = 0.1f;      // r
 constexpr float COOLING_RATE = 0.9998f;      // c (faster cooling, rely on reheating)
-constexpr float INITIAL_TEMP_FACTOR = 0.15f; // w - higher for more initial exploration
-constexpr float MAX_REMOVAL_FRACTION = 0.15f; // xi - small focused removal (best performance)
+constexpr float INITIAL_TEMP_FACTOR = 0.30f; // w - higher temp for large problems to accept more moves
+constexpr float MAX_REMOVAL_FRACTION = 0.05f; // xi - reduced for faster iteration with cross-agent repair
 constexpr int MIN_REMOVAL = 4;
 constexpr int WEIGHT_UPDATE_INTERVAL = 100;
 constexpr int BEST_CHECK_INTERVAL = 1000;
@@ -251,7 +251,7 @@ struct TerminationConfig {
 struct LaunchConfig {
     static constexpr int ALNS_BLOCK_SIZE = 256;
     static constexpr int ALNS_BLOCKS_PER_GPU = 32;
-    static constexpr int ITERATIONS_PER_LAUNCH = 1000;
+    static constexpr int ITERATIONS_PER_LAUNCH = 100;
 
     // Shared memory requirements
     static constexpr int EVAL_SHARED_MEM =

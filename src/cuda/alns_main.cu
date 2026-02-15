@@ -18,7 +18,8 @@ __device__ void applyRepairOperatorParallel(
     Solution* sol, RemovedBank* removed,
     const float* travel_times, const float* processing_times,
     int travel_pitch, int operator_id,
-    int tid, int num_threads, float* shared_mem);
+    int tid, int num_threads, float* shared_mem,
+    XorShift128* rng = nullptr);
 
 __device__ float evaluateSingleAgentDevice(
     Solution* sol, const float* travel_times,
@@ -34,6 +35,18 @@ __device__ void applyPickupRepositioning(
     Solution* sol, const float* travel_times,
     const float* processing_times, int travel_pitch,
     int max_iterations);
+
+__device__ void applyCrossAgentExchangeParallel(
+    Solution* sol, const float* travel_times,
+    const float* processing_times, int travel_pitch,
+    int max_iterations, int tid, int num_threads,
+    float* shared_pickup_ready, float* shared_data);
+
+__device__ void applyPickupRepositioningParallel(
+    Solution* sol, const float* travel_times,
+    const float* processing_times, int travel_pitch,
+    int max_iterations, int tid, int num_threads,
+    float* shared_data);
 
 // ============================================================================
 // OPERATOR WEIGHT UPDATE
@@ -114,9 +127,19 @@ __device__ void checkAndImportGlobalBest(
     Solution* local_best,
     float* local_best_makespan
 ) {
-    if (global_best->makespan < *local_best_makespan) {
-        copySolutionVectorized(local_best, &global_best->solution, 0, 1);
-        *local_best_makespan = global_best->makespan;
+    // Quick check without lock
+    if (global_best->makespan >= *local_best_makespan) {
+        return;
+    }
+
+    // Acquire lock before reading to prevent torn reads from concurrent writes
+    if (atomicCAS(&global_best->lock, 0, 1) == 0) {
+        if (global_best->makespan < *local_best_makespan) {
+            copySolutionVectorized(local_best, &global_best->solution, 0, 1);
+            *local_best_makespan = global_best->makespan;
+        }
+        __threadfence();
+        atomicExch(&global_best->lock, 0);
     }
 }
 
@@ -193,6 +216,10 @@ __global__ void alnsMainLoopKernel(
     __shared__ float new_makespan;
     __shared__ int accept;
     __shared__ bool feasible;
+    __shared__ float shared_completion[MAX_AGENTS];
+    __shared__ bool shared_agent_feasible[MAX_AGENTS];
+    __shared__ int do_pickup_repo;
+    __shared__ int do_cross_agent;
 
     // Initialize RNG per block (seeded by block_id and gpu_id)
     XorShift128 rng;
@@ -212,10 +239,11 @@ __global__ void alnsMainLoopKernel(
             destroy_op = rouletteWheelSelect(state->destroy_weights, NUM_DESTROY_OPS, rng);
             repair_op = rouletteWheelSelect(state->repair_weights, NUM_REPAIR_OPS, rng);
 
-            // Determine removal size
-            int min_remove = max(MIN_REMOVAL, d_params.num_customers / 10);
+            // Determine removal size - scale with problem size but keep manageable for cross-agent repair
             int max_remove = min(d_params.num_customers / 2,
                                 static_cast<int>(MAX_REMOVAL_FRACTION * d_params.num_customers));
+            max_remove = max(max_remove, MIN_REMOVAL);  // Ensure at least MIN_REMOVAL
+            int min_remove = max(MIN_REMOVAL, max_remove / 2);  // Min is half of max
             num_to_remove = rng.nextIntRange(min_remove, max_remove);
         }
         __syncthreads();
@@ -241,15 +269,50 @@ __global__ void alnsMainLoopKernel(
         // Use shared_data area for parallel repair (after pickup_ready buffer)
         float* repair_shared = shared_data;
         applyRepairOperatorParallel(working, removed, travel_times, processing_times,
-                                    travel_pitch, repair_op, tid, blockDim.x, repair_shared);
+                                    travel_pitch, repair_op, tid, blockDim.x, repair_shared, &rng);
         // Note: applyRepairOperatorParallel includes __syncthreads() internally
 
         // ================================================================
-        // STEP 5: Evaluate new solution
+        // STEP 5: Evaluate new solution (parallel across agents)
+        // Two-phase for cross-agent pickups: phase 1 writes pickup_ready
+        // from DROPs, phase 2 reads correct pickup_ready for PICKs
         // ================================================================
+        if (tid < d_params.num_agents) {
+            bool agent_feas;
+            evaluateSingleAgentDevice(
+                working, travel_times, processing_times, travel_pitch,
+                tid, pickup_ready, &agent_feas);
+        }
+        __syncthreads();  // All DROPs have written correct pickup_ready
+
+        if (tid < d_params.num_agents) {
+            bool agent_feas;
+            float completion = evaluateSingleAgentDevice(
+                working, travel_times, processing_times, travel_pitch,
+                tid, pickup_ready, &agent_feas);
+            working->completion_times[tid] = completion;
+            shared_completion[tid] = completion;
+            shared_agent_feasible[tid] = agent_feas;
+        }
+        __syncthreads();
+
         if (tid == 0) {
-            new_makespan = quickEvaluate(working, travel_times, processing_times,
-                                         travel_pitch, pickup_ready, &feasible);
+            float ms = 0.0f;
+            bool all_f = true;
+            for (int a = 0; a < d_params.num_agents; a++) {
+                ms = fmaxf(ms, shared_completion[a]);
+                all_f = all_f && shared_agent_feasible[a];
+            }
+
+            // Completeness check: repair must have inserted all removed customers
+            if (all_f && removed->count > 0) {
+                all_f = false;
+            }
+
+            working->makespan = ms;
+            working->feasibility_flags = all_f ? FEASIBILITY_OK : FEASIBILITY_INVENTORY_VIOLATION;
+            new_makespan = ms;
+            feasible = all_f;
         }
         __syncthreads();
 
@@ -291,6 +354,7 @@ __global__ void alnsMainLoopKernel(
             if (accept) {
                 state->acceptances++;
             }
+
         }
         __syncthreads();
 
@@ -317,7 +381,7 @@ __global__ void alnsMainLoopKernel(
         __syncthreads();
 
         // ================================================================
-        // STEP 8: Cool temperature and periodic updates
+        // STEP 8: Cool temperature and periodic updates (thread 0)
         // ================================================================
         if (tid == 0) {
             state->temperature *= COOLING_RATE;
@@ -335,29 +399,51 @@ __global__ void alnsMainLoopKernel(
                 updateOperatorWeights(state);
             }
 
-            // Periodic local search to optimize pickup positions (every 500 iterations)
-            if (state->iteration % 500 == 0) {
-                // First try repositioning pickups within same agent
-                applyPickupRepositioning(current, travel_times, processing_times, travel_pitch, 3);
-                // Then try cross-agent exchange
-                applyCrossAgentExchange(current, travel_times, processing_times, travel_pitch, 1);
-                current_makespan = current->makespan;
-                // Check if local search improved current to new best
-                if (current_makespan < best->makespan) {
-                    copySolutionVectorized(best, current, 0, 1);
-                    best->makespan = current_makespan;
-                    state->best_makespan = current_makespan;
-                    state->last_improvement_iter = state->iteration;
-                    tryUpdateGlobalBest(global_best, current, gpu_id, block_id, state->iteration);
-                }
-            }
-
             // Periodic global best check
             if (state->iteration % BEST_CHECK_INTERVAL == 0) {
                 checkAndImportGlobalBest(global_best, best, &state->best_makespan);
             }
+
+            // Set flags for parallel local search
+            do_pickup_repo = (state->iteration % 200 == 0 && state->iteration > 0) ? 1 : 0;
+            do_cross_agent = (state->iteration % 500 == 0 && state->iteration > 0) ? 1 : 0;
         }
         __syncthreads();
+
+        // ================================================================
+        // STEP 9: Parallel local search (all threads participate)
+        // ================================================================
+        if (do_pickup_repo) {
+            applyPickupRepositioningParallel(current, travel_times, processing_times,
+                                              travel_pitch, 3, tid, blockDim.x, shared_data);
+            if (tid == 0) {
+                current_makespan = current->makespan;
+                if (current_makespan < best->makespan) {
+                    copySolutionVectorized(best, current, 0, 1);
+                    best->makespan = current_makespan;
+                    state->best_makespan = current_makespan;
+                    tryUpdateGlobalBest(global_best, current, gpu_id, block_id, state->iteration);
+                }
+            }
+            __syncthreads();
+        }
+
+        if (do_cross_agent) {
+            applyCrossAgentExchangeParallel(current, travel_times, processing_times,
+                                             travel_pitch, 3, tid, blockDim.x,
+                                             pickup_ready, shared_data);
+            if (tid == 0) {
+                current_makespan = current->makespan;
+                if (current_makespan < best->makespan) {
+                    copySolutionVectorized(best, current, 0, 1);
+                    best->makespan = current_makespan;
+                    state->best_makespan = current_makespan;
+                    tryUpdateGlobalBest(global_best, current, gpu_id, block_id, state->iteration);
+                }
+            }
+            __syncthreads();
+        }
+
     }
 }
 

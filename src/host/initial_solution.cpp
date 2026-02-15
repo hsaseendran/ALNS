@@ -157,8 +157,7 @@ SolutionCPU constructNearestNeighbor(const Problem& problem) {
     }
 
     // =======================================================================
-    // BUILD SIMPLE FEASIBLE SOLUTION (same-agent pickup for now)
-    // Cross-agent pickup will be explored by ALNS
+    // BUILD FEASIBLE SOLUTION (same-agent initial, ALNS explores cross-agent)
     // =======================================================================
 
     float makespan = 0.0f;
@@ -318,7 +317,10 @@ float evaluateRoute(const Route& route, const Problem& problem,
 }
 
 // Check if route is feasible (inventory constraints)
-bool isRouteFeasible(const Route& route, int resources_per_agent) {
+// For same-agent: checks inventory + drop-before-pick
+// For cross-agent pickups: pass the set of customers dropped on OTHER agents
+bool isRouteFeasible(const Route& route, int resources_per_agent,
+                     const std::set<int>* external_drops = nullptr) {
     int inventory = resources_per_agent;
     std::set<int> dropped;
 
@@ -330,7 +332,12 @@ bool isRouteFeasible(const Route& route, int resources_per_agent) {
             dropped.insert(op.customer);
         } else {  // PICK
             if (inventory >= resources_per_agent) return false;
-            if (!dropped.count(op.customer)) return false;  // Must drop before pick
+            // For cross-agent: customer may have been dropped by another agent
+            bool was_dropped = dropped.count(op.customer) > 0;
+            if (external_drops) {
+                was_dropped = was_dropped || external_drops->count(op.customer) > 0;
+            }
+            if (!was_dropped) return false;  // Must drop before pick (on some agent)
             inventory++;
         }
     }
@@ -394,9 +401,11 @@ bool tryRelocateFromCritical(SolutionCPU& solution, const Problem& problem) {
             if (!isRouteFeasible(trial_critical, problem.resources_per_agent)) continue;
             if (!isRouteFeasible(trial_slack, problem.resources_per_agent)) continue;
 
-            // Evaluate new completion times
-            float new_critical_time = evaluateRoute(trial_critical, problem, pickup_ready);
-            float new_slack_time = evaluateRoute(trial_slack, problem, pickup_ready);
+            // Evaluate new completion times - use fresh copies to avoid side-effect corruption
+            std::vector<float> pr1 = pickup_ready;
+            float new_critical_time = evaluateRoute(trial_critical, problem, pr1);
+            std::vector<float> pr2 = pickup_ready;
+            float new_slack_time = evaluateRoute(trial_slack, problem, pr2);
             float new_makespan = std::max(new_critical_time, new_slack_time);
 
             // Also check other agents
@@ -420,11 +429,150 @@ bool tryRelocateFromCritical(SolutionCPU& solution, const Problem& problem) {
     return false;
 }
 
+// Try moving pickup from bottleneck agent to a different agent (cross-agent pickup)
+bool tryPickupRelocation(SolutionCPU& solution, const Problem& problem) {
+    int M = solution.routes.size();
+    int N = problem.num_customers;
+
+    // Find critical agent (highest completion time)
+    int critical_agent = 0;
+    float max_time = 0;
+    for (int a = 0; a < M; a++) {
+        if (solution.routes[a].completion_time > max_time) {
+            max_time = solution.routes[a].completion_time;
+            critical_agent = a;
+        }
+    }
+
+    // Compute pickup_ready for all customers (two-pass for cross-agent correctness)
+    std::vector<float> pickup_ready(N, 0.0f);
+    for (const auto& route : solution.routes) {
+        float time = 0.0f;
+        int location = 0;
+        for (const auto& op : route.operations) {
+            time += problem.getTravel(location, op.customer + 1);
+            if (op.type == 0) {
+                pickup_ready[op.customer] = time + problem.processing_times[op.customer];
+            } else {
+                time = std::max(time, pickup_ready[op.customer]);
+            }
+            location = op.customer + 1;
+        }
+    }
+    // Second pass for correct cross-agent timing
+    for (auto& route : solution.routes) {
+        float time = 0.0f;
+        int location = 0;
+        for (auto& op : route.operations) {
+            time += problem.getTravel(location, op.customer + 1);
+            if (op.type == 0) {
+                pickup_ready[op.customer] = time + problem.processing_times[op.customer];
+            } else {
+                time = std::max(time, pickup_ready[op.customer]);
+            }
+            op.scheduled_time = time;
+            location = op.customer + 1;
+        }
+        time += problem.getTravel(location, 0);
+        route.completion_time = time;
+    }
+
+    auto& critical_route = solution.routes[critical_agent];
+
+    // Try each PICK operation on the critical agent
+    for (int i = (int)critical_route.operations.size() - 1; i >= 0; i--) {
+        if (critical_route.operations[i].type != 1) continue;  // Only pickups
+        int customer = critical_route.operations[i].customer;
+        float ready = pickup_ready[customer];
+
+        float best_improvement = 50.0f;  // Minimum threshold
+        int best_target = -1;
+        int best_pos = -1;
+
+        // Build set of customers dropped on critical agent (for cross-agent feasibility)
+        std::set<int> critical_drops;
+        for (const auto& op : critical_route.operations) {
+            if (op.type == 0) critical_drops.insert(op.customer);
+        }
+
+        for (int tgt = 0; tgt < M; tgt++) {
+            if (tgt == critical_agent) continue;
+
+            auto& tgt_route = solution.routes[tgt];
+            int tgt_len = tgt_route.operations.size();
+
+            for (int p = 0; p <= tgt_len; p++) {
+                // Try inserting the pickup at position p
+                Route trial = tgt_route;
+                Operation pick_op = {customer, 1, 0.0f};
+                trial.operations.insert(trial.operations.begin() + p, pick_op);
+
+                // Cross-agent: the customer was dropped on critical agent, not target
+                if (!isRouteFeasible(trial, problem.resources_per_agent, &critical_drops)) continue;
+
+                // Use fresh copy of pickup_ready for EACH evaluation to avoid side-effect corruption
+                std::vector<float> pr1 = pickup_ready;
+                float new_tgt_time = evaluateRoute(trial, problem, pr1);
+
+                // Evaluate critical route without the pickup - use fresh copy
+                Route trial_crit = critical_route;
+                trial_crit.operations.erase(trial_crit.operations.begin() + i);
+                std::vector<float> pr2 = pickup_ready;
+                float new_crit_time = evaluateRoute(trial_crit, problem, pr2);
+
+                float new_ms = std::max(new_crit_time, new_tgt_time);
+                for (int a = 0; a < M; a++) {
+                    if (a != critical_agent && a != tgt)
+                        new_ms = std::max(new_ms, solution.routes[a].completion_time);
+                }
+
+                float impr = max_time - new_ms;
+                if (impr > best_improvement) {
+                    best_improvement = impr;
+                    best_target = tgt;
+                    best_pos = p;
+                }
+            }
+        }
+
+        if (best_target >= 0) {
+            // Apply the pickup relocation
+            Operation pick_op = critical_route.operations[i];
+            critical_route.operations.erase(critical_route.operations.begin() + i);
+            solution.routes[best_target].operations.insert(
+                solution.routes[best_target].operations.begin() + best_pos, pick_op);
+
+            // Recompute timing (two-pass)
+            std::vector<float> pr(N, 0.0f);
+            for (auto& route : solution.routes)
+                route.completion_time = evaluateRoute(route, problem, pr);
+            for (auto& route : solution.routes)
+                route.completion_time = evaluateRoute(route, problem, pr);
+
+            solution.makespan = 0;
+            for (const auto& route : solution.routes)
+                solution.makespan = std::max(solution.makespan, route.completion_time);
+
+            return true;
+        }
+    }
+    return false;
+}
+
 void applyLocalSearch(SolutionCPU& solution, const Problem& problem) {
     // Try relocating customers from critical agent to balance load
     int improvements = 0;
     for (int iter = 0; iter < 20; iter++) {
         if (tryRelocateFromCritical(solution, problem)) {
+            improvements++;
+        } else {
+            break;
+        }
+    }
+
+    // Try cross-agent pickup relocation
+    for (int iter = 0; iter < 20; iter++) {
+        if (tryPickupRelocation(solution, problem)) {
             improvements++;
         } else {
             break;
